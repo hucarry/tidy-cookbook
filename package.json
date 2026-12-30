@@ -9,6 +9,7 @@
     "start": "next start",
     "lint": "eslint",
     "cf:typecheck": "tsc -p worker/tsconfig.json",
+    "test:store-sync": "node --no-warnings --experimental-strip-types --test src/lib/cart-sync.test.mts",
     "preview": "pnpm build && wrangler dev",
     "deploy": "pnpm build && wrangler deploy",
     "import": "node scripts/import-recipe.mjs"
