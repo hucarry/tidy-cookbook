@@ -1,6 +1,6 @@
-import { dishById } from "@/data/dishes";
-import type { Dish, IngredientGroup } from "@/data/types";
-import type { BoughtMark, Meal } from "./protocol";
+import { dishById } from "../data/dishes";
+import type { Dish, IngredientGroup } from "../data/types";
+import type { BoughtMark, Meal, MealItem } from "./protocol";
 
 export type ShopItem = {
   name: string;
@@ -11,18 +11,24 @@ export type ShopItem = {
 /** 待吃订单的买菜清单项：多带一个「这个食材出现在哪些订单」 */
 export type MealShopItem = ShopItem & { mealIds: string[] };
 
+type ShoppingRow = { dish: Dish; qty: number; mealId?: string };
+
 const GROUP_ORDER: IngredientGroup["group"][] = ["主料", "辅料", "调料"];
 
-/** "300g" → [300, "g"]；"适量" → null */
+/** "半小勺" → [0.5, "小勺"]；"适量" → null。「各」随单位保留，避免与总量混加。 */
 function parseAmount(raw: string): [number, string] | null {
-  const m = raw.match(/^([\d.]+)\s*(.*)$/);
+  const m = raw.match(/^(各?)(半|[\d.]+)\s*(.*)$/);
   if (!m) return null;
-  const n = Number(m[1]);
-  return Number.isFinite(n) ? [n, m[2].trim()] : null;
+  const [, prefix, amount, unit] = m;
+  const n = amount === "半" ? 0.5 : Number(amount);
+  return Number.isFinite(n) ? [n, prefix + unit.trim()] : null;
 }
 
-function fmt(n: number) {
-  return Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, "");
+function formatAmount(n: number, key: string) {
+  const prefix = key.startsWith("各") ? "各" : "";
+  const unit = key.slice(prefix.length);
+  const amount = n === 0.5 && /^[\u4e00-\u9fff]/.test(unit) ? "半" : Number(n.toFixed(10));
+  return `${prefix}${amount}${unit}`;
 }
 
 /**
@@ -32,7 +38,16 @@ function fmt(n: number) {
 export function buildShoppingList(
   rows: { dish: Dish; qty: number }[],
 ): { group: IngredientGroup["group"]; items: ShopItem[] }[] {
-  return build(rows.map((r) => ({ ...r, mealId: "" })));
+  return build(rows);
+}
+
+function mealRows(items: readonly MealItem[], mealId?: string): ShoppingRow[] {
+  const rows: ShoppingRow[] = [];
+  for (const it of items) {
+    const dish = dishById.get(it.dishId);
+    if (dish) rows.push({ dish, qty: it.qty, mealId });
+  }
+  return rows;
 }
 
 /**
@@ -43,33 +58,38 @@ export function buildShoppingList(
 export function buildMealShoppingList(
   meals: Meal[],
 ): { group: IngredientGroup["group"]; items: MealShopItem[] }[] {
-  const rows: { dish: Dish; qty: number; mealId: string }[] = [];
-  for (const m of meals) {
-    for (const it of m.items) {
-      const dish = dishById.get(it.dishId);
-      if (dish) rows.push({ dish, qty: it.qty, mealId: m.id });
-    }
-  }
-  return build(rows);
+  return build(meals.flatMap((m) => mealRows(m.items, m.id)));
 }
 
-/** 一项食材涉及的所有订单都已勾选才算买好 */
+/** 对比同一订单改动前后的需求。任一单位用量或文字用量的份数增加，旧勾选就不足以覆盖。 */
+export function increasedIngredientNames(before: readonly MealItem[], after: readonly MealItem[]): Set<string> {
+  const previous = accumulate(mealRows(before));
+  const increased = new Set<string>();
+  const grew = (old: Map<string, number>, next: Map<string, number>) =>
+    [...next].some(([key, qty]) => qty > (old.get(key) ?? 0));
+
+  for (const [name, next] of accumulate(mealRows(after))) {
+    const old = previous.get(name);
+    if (!old || grew(old.nums, next.nums) || grew(old.texts, next.texts)) increased.add(name);
+  }
+  return increased;
+}
+
+/** 勾选只含订单和食材名，加量时需先清理失效勾选。所有相关订单都已勾选才算买好。 */
 export function isBought(item: { name: string; mealIds: string[] }, bought: BoughtMark[]): boolean {
   if (item.mealIds.length === 0) return false;
   const done = new Set(bought.filter((b) => b.name === item.name).map((b) => b.mealId));
   return item.mealIds.every((id) => done.has(id));
 }
 
-function build(
-  rows: { dish: Dish; qty: number; mealId: string }[],
-): { group: IngredientGroup["group"]; items: MealShopItem[] }[] {
+function accumulate(rows: ShoppingRow[]) {
   const acc = new Map<
     string,
     {
       group: IngredientGroup["group"];
       name: string;
       nums: Map<string, number>;
-      texts: Set<string>;
+      texts: Map<string, number>;
       from: Set<string>;
       mealIds: Set<string>;
     }
@@ -85,7 +105,7 @@ function build(
             group: g.group,
             name: it.name,
             nums: new Map(),
-            texts: new Set(),
+            texts: new Map(),
             from: new Set(),
             mealIds: new Set(),
           };
@@ -96,18 +116,23 @@ function build(
         e.from.add(dish.name);
         if (mealId) e.mealIds.add(mealId);
 
-        const p = parseAmount(it.amount);
-        if (p) e.nums.set(p[1], (e.nums.get(p[1]) ?? 0) + p[0] * qty);
-        else if (it.amount) e.texts.add(it.amount);
+        // 文字用量按份计数以判断加量，展示时只保留一份原文。
+        const parsed = parseAmount(it.amount);
+        const totals = parsed ? e.nums : e.texts;
+        const [amount, unit] = parsed ?? [1, it.amount];
+        totals.set(unit, (totals.get(unit) ?? 0) + amount * qty);
       }
     }
   }
 
-  const out = GROUP_ORDER.map((group) => ({ group, items: [] as MealShopItem[] }));
+  return acc;
+}
 
-  for (const e of acc.values()) {
-    const parts = [...e.nums.entries()].map(([unit, n]) => `${fmt(n)}${unit}`);
-    if (parts.length === 0) parts.push(...e.texts);
+function build(rows: ShoppingRow[]): { group: IngredientGroup["group"]; items: MealShopItem[] }[] {
+  const out = GROUP_ORDER.map((group) => ({ group, items: [] as MealShopItem[] }));
+  for (const e of accumulate(rows).values()) {
+    const parts = [...e.nums].map(([unit, n]) => formatAmount(n, unit));
+    for (const text of e.texts.keys()) if (text) parts.push(text);
     out
       .find((o) => o.group === e.group)!
       .items.push({
