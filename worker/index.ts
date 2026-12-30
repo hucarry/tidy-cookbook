@@ -346,8 +346,9 @@ function connectKitchen(req: Request, env: Env, user: SessionUser): Promise<Resp
   u.searchParams.set("uid", user.id);
   u.searchParams.set("role", user.role);
   u.searchParams.set("name", user.displayName);
-  // 客户端协议版本原样透传，缺失就当旧页面
-  u.searchParams.set("v", u.searchParams.get("v") ?? "0");
+  // 转发客户端自己的版本，由 KitchenDO 向 v3 等旧页面发刷新提示。
+  const version = Number(u.searchParams.get("v"));
+  u.searchParams.set("v", Number.isSafeInteger(version) && version > 0 ? String(version) : "0");
   return stub.fetch(new Request(u.toString(), req)).then((res) => {
     // 客户端用子协议带令牌时，握手必须原样回显，否则浏览器会断开
     const proto = wsProtocol(req);

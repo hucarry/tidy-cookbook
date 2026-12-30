@@ -19,10 +19,34 @@ function structure(db) {
   };
 }
 
+// 结构比对之外，两条建库路径都要验证草稿唯一性和明细级联删除。
+function checkMealPlan(db) {
+  db.exec("SAVEPOINT check_plan");
+  db.exec("INSERT INTO kitchen VALUES ('other', '另一厨房', 0)");
+  const slot = db.prepare(`
+    INSERT INTO plan_slot (id, kitchen_id, date, meal_type, updated_by, updated_at)
+    VALUES (?, ?, '2024-01-02', ?, 'u', 1) RETURNING rev
+  `);
+  assert.equal(slot.get("a", "main", 3).rev, 1);
+  assert.throws(() => slot.get("b", "main", 3), /UNIQUE constraint failed/);
+  slot.get("b", "other", 3);
+  slot.get("c", "main", 4);
+  assert.throws(() => slot.get("d", "main", 5), /CHECK constraint failed/);
+  const item = db.prepare("INSERT INTO plan_item (slot_id, dish_id, qty) VALUES (?, '20', ?)");
+  assert.throws(() => item.run("missing", 1), /FOREIGN KEY constraint failed/);
+  assert.throws(() => item.run("a", 0), /CHECK constraint failed/);
+  item.run("a", 2);
+  item.run("b", 1);
+  db.exec("DELETE FROM plan_slot WHERE id = 'a'");
+  assert.deepEqual(db.prepare("SELECT slot_id FROM plan_item").all().map((r) => r.slot_id), ["b"]);
+  db.exec("ROLLBACK TO check_plan; RELEASE check_plan");
+}
+
 // 新库只执行当前基线，绝不能在此库上重放历史迁移。
 const fresh = new DatabaseSync(":memory:");
 fresh.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
 assert.ok(fresh.prepare("SELECT 1 FROM kitchen WHERE id = 'main'").get());
+checkMealPlan(fresh);
 const expected = structure(fresh);
 fresh.close();
 console.log("Fresh database: schema.sql OK");
@@ -54,6 +78,7 @@ legacy.exec(`
 `);
 const dir = new URL("../migrations/", import.meta.url);
 const migrations = readdirSync(dir).filter((name) => name.endsWith(".sql")).sort();
+assert.ok(migrations.includes("0010_meal_plan.sql"));
 for (const name of migrations) {
   console.log(`Legacy database: applying ${name}`);
   legacy.exec(readFileSync(new URL(name, dir), "utf8"));
@@ -72,6 +97,7 @@ for (const column of expected.columns) {
   }
 }
 assert.deepEqual(structure(legacy), expected);
+checkMealPlan(legacy);
 
 // 验证 0003 的数字菜品 ID、0005 的累计统计和 0006 的餐饮日回填。
 const cart = legacy.prepare("SELECT dish_id, qty FROM cart_item WHERE kitchen_id = 'main'").get();

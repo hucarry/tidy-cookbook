@@ -1,39 +1,8 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { compileFunction } from "node:vm";
 import * as jsx from "react/jsx-runtime";
-import ts from "typescript";
-import * as zustand from "zustand";
-import * as ingredients from "../src/data/ingredients.ts";
-import * as cartSync from "../src/lib/cart-sync.ts";
 import * as mealTime from "../src/lib/meal-time.ts";
-import * as protocol from "../src/lib/protocol.ts";
-import * as consistency from "../worker/order-consistency.ts";
-
-// 运行真实的 TS 处理函数，只注入浏览器 / Worker 环境和测试数据。
-function load(file, imports, globals = {}) {
-  const source = readFileSync(new URL(file, import.meta.url), "utf8");
-  const { outputText } = ts.transpileModule(source, {
-    fileName: file,
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
-  });
-  const exports = {};
-  compileFunction(outputText, ["exports", "require", ...Object.keys(globals)])(
-    exports, (id) => imports[id], ...Object.values(globals),
-  );
-  return exports;
-}
-
-function cartStore(me) {
-  return load("../src/lib/store.ts", {
-    zustand, "zustand/middleware": { persist: (init) => init },
-    "./auth-store": { useAuth: { getState: () => ({ me }) }, canDelete: (user) => user.role === "owner" },
-    "./meal-time": mealTime, "./cart-sync": cartSync, "./protocol": protocol,
-    "@/data/dishes": { normalizeDishId: String },
-  });
-}
+import { cartStore, date, kitchen, line, load, syncClient } from "./meal-test-utils.mjs";
 
 test("访客不能乐观批删或重放旧版批删，单道移除仍可离线排队", () => {
   const me = { role: "guest" };
@@ -55,33 +24,6 @@ test("访客不能乐观批删或重放旧版批删，单道移除仍可离线�
   cart.removeMany(["1"]);
   assert.deepEqual(cart.takeOutbox().map((op) => op.type), ["removeMany"]);
 });
-
-function syncClient(store) {
-  const sockets = [];
-  class Socket {
-    static OPEN = 1;
-    readyState = 0;
-    sent = [];
-    constructor() { sockets.push(this); }
-    open() { this.readyState = 1; this.onopen(); }
-    send(raw) {
-      const msg = JSON.parse(raw);
-      this.sent.push(msg.reqId ?? msg.opId ?? msg.type);
-    }
-    receive(msg) { this.onmessage({ data: JSON.stringify(msg) }); }
-    close() { this.readyState = 3; this.onclose(); }
-  }
-  const globals = {
-    window: {}, document: { addEventListener() {} }, location: {}, WebSocket: Socket,
-    setInterval() {}, setTimeout() {},
-  };
-  const sync = load("../src/lib/sync.ts", {
-    "./auth-store": { getToken: () => null }, "./protocol": protocol, "./store": store,
-  }, globals);
-  load("../src/lib/meal-actions.ts", { "./sync": sync, "./store": store }, globals);
-  sync.connect();
-  return { sync, sockets };
-}
 
 test("离线勾选首连只发一次，重连各发一次，丢弃旧连接的快照、回执和拒绝", async (t) => {
   const cart = {
@@ -208,22 +150,6 @@ test("订单卡片离线禁删，确认框打开后掉线也不执行删除", (t
   assert.equal(onDelete.mock.callCount(), 0);
 });
 
-const auth = { normalizeName: (name) => name ?? null };
-const { KitchenDO } = load("../worker/kitchen-do.ts", {
-  "./auth": auth,
-  "./meals": load("../worker/meals.ts", { "./auth": auth }),
-  "./order-consistency": consistency,
-  "../src/data/ingredients": ingredients,
-  "../src/data/raw": { RAW: [
-    [1, "甲", null, null, null, null, "主|肉 200g;盐 少许"],
-    [2, "乙", null, null, null, null, "主|蛋 2个;盐 少许"],
-  ] },
-  "../src/lib/meal-time": mealTime,
-  "../src/lib/protocol": protocol,
-}, { WebSocketRequestResponsePair: class {} });
-
-const date = "2026-12-30";
-const line = (dishId, qty = 1) => ({ dishId, qty });
 const order = { type: "placeOrder", reqId: "order", date, slot: 2, items: [line("1")] };
 const save = { type: "saveMeal", reqId: "save", mealId: "lunch", rev: 1, date, slot: 2 };
 
@@ -256,55 +182,6 @@ test("同一菜品快照重试复用请求号，换日期或餐次分配新号",
   }
   assert.deepEqual(sent, ["1", "1", "2", "3", "1"]);
 });
-
-// 在内存 SQLite 上执行实际的读写 SQL，不连接 D1。
-function kitchen(t) {
-  t.mock.method(Date, "now", () => Date.parse(date + "T10:00:00+08:00"));
-  const sql = new DatabaseSync(":memory:");
-  t.after(() => sql.close());
-  sql.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
-  sql.exec(`
-    INSERT INTO cart_item VALUES ('main','1',1,'u',1,1);
-    INSERT INTO meal VALUES ('breakfast','main','u',1,'${date}',1,1,1),
-                            ('lunch','main','u',1,'${date}',2,1,1),
-                            ('dinner','main','u',1,'${date}',3,1,1);
-    INSERT INTO meal_item VALUES ('breakfast','1',1,'u'), ('lunch','1',1,'u'),
-                                 ('lunch','2',2,'u'), ('dinner','2',1,'u');
-    INSERT INTO shopping_done VALUES ('main','lunch','肉',1), ('main','lunch','蛋',1),
-                                     ('main','lunch','盐',1), ('main','dinner','蛋',1),
-                                     ('main','dinner','盐',1);
-  `);
-  const DB = {
-    prepare(query) {
-      const stmt = sql.prepare(query);
-      return { bind: (...args) => ({
-        first: () => stmt.get(...args),
-        all: () => ({ results: stmt.all(...args) }),
-        run: () => stmt.run(...args),
-      }) };
-    },
-    batch: (statements) => statements.map((s) => s.all()),
-  };
-  const messages = [];
-  const ws = { send: (raw) => messages.push(JSON.parse(raw)) };
-  const peer = { send: t.mock.fn() };
-  const storage = new Map();
-  const state = {
-    storage: { kv: { get: (k) => storage.get(k), put: (k, v) => storage.set(k, v), delete: (k) => storage.delete(k) } },
-    setWebSocketAutoResponse() {}, getWebSockets: () => [ws, peer],
-  };
-  let room = new KitchenDO(state, { DB });
-  function restart() { room = new KitchenDO(state, { DB }); }
-  async function send(op, role = "guest", v = protocol.PROTOCOL_VERSION) {
-    messages.length = 0;
-    ws.deserializeAttachment = () => ({ role, userId: "u", v });
-    await room.webSocketMessage(ws, JSON.stringify(op));
-    return messages.at(-1);
-  }
-  const marks = (id) => sql.prepare("SELECT name FROM shopping_done WHERE meal_id = ? ORDER BY name")
-    .all(id).map((r) => r.name);
-  return { send, room, messages, marks, peer, restart, DB };
-}
 
 test("访客不能批删、清空、补录或修改已过饭点的餐，也不能把午餐并入早餐", async (t) => {
   const { send, messages } = kitchen(t);

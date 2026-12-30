@@ -8,7 +8,7 @@
  *   快照和买菜差量共享序号，缺失差量时拉取完整快照，保留未确认的本地操作。
  *   断网照常加菜，重连后 outbox 自动回放；掉线时 inflight 退回 outbox 重发。
  *
- * 订单类操作（RequestOp）必须在线：request() 发出后等服务端 ack，
+ * 订单和周菜谱操作（RequestOp）必须在线：request() 发出后等服务端 ack，
  *   断线重连会用同一 reqId 重发（服务端按 reqId 去重），15 秒没回执就放弃等待。
  */
 
@@ -16,6 +16,7 @@ import { useSyncExternalStore } from "react";
 import { getToken } from "./auth-store";
 import {
   PROTOCOL_VERSION,
+  type RequestError,
   type RequestOp,
   type ServerMessage,
 } from "./protocol";
@@ -28,7 +29,7 @@ type Listener = (s: SyncStatus) => void;
 export type Ack = {
   ok: boolean;
   reason?: string;
-  code?: "conflict" | "forbidden" | "invalid" | "not_found";
+  code?: RequestError;
   mealId?: string;
 };
 
@@ -71,7 +72,8 @@ export function useSyncStatus(): SyncStatus {
 
 // ── 订单类请求 ──
 type Pending = {
-  op: RequestOp;
+  /** 保留首次发送的内容，避免编辑中的明细变化后，同号重发了另一份草稿。 */
+  payload: string;
   promise: Promise<Ack>;
   resolve: (a: Ack) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -102,10 +104,11 @@ export function request(op: RequestOp): Promise<Ack> {
   if (ws?.readyState !== WebSocket.OPEN) {
     return Promise.resolve({ ok: false, reason: "离线中，联网后再试" });
   }
+  const payload = JSON.stringify(op);
   let resolve!: (a: Ack) => void;
   const promise = new Promise<Ack>((r) => (resolve = r));
-  pending.set(op.reqId, { op, promise, resolve, timer: armTimer(op.reqId) });
-  ws.send(JSON.stringify(op));
+  pending.set(op.reqId, { payload, promise, resolve, timer: armTimer(op.reqId) });
+  ws.send(payload);
   return promise;
 }
 
@@ -115,7 +118,7 @@ function resendPending() {
   for (const [reqId, p] of pending) {
     clearTimeout(p.timer);
     p.timer = armTimer(reqId);
-    ws.send(JSON.stringify(p.op));
+    ws.send(p.payload);
   }
 }
 

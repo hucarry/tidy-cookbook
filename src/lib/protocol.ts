@@ -8,7 +8,7 @@ import type { Slot } from "./meal-time";
  * 客户端连接 /api/sync 时带 ?v=；服务端发现低于此版本时，对 v>=2 的页面回 { type: "reload" }（自动刷新一次），
  * 更早的页面回 denied 提示手动刷新
  */
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 
 /** 点菜单里的一行 */
 export type CartItem = {
@@ -55,6 +55,19 @@ export type Meal = {
   review?: MealReview | null;
 };
 
+/** 周菜谱草稿，备注和选项仅供计划使用。 */
+export type PlanItem = { dishId: string; qty: number; note?: string; options?: string };
+export type PlanSlot = {
+  id: string;
+  date: string;
+  slot: Slot;
+  rev: number;
+  updatedById: string;
+  updatedBy: string | null;
+  updatedAt: number;
+  items: PlanItem[];
+};
+
 /** 买菜勾选：某张订单的某个食材已买 */
 export type BoughtMark = { mealId: string; name: string };
 
@@ -78,6 +91,8 @@ export type Snapshot = {
   items: CartItem[];
   /** 待吃订单：mealDate >= today，按 mealDate、slot 升序 */
   meals: Meal[];
+  /** 本周一至下周日的草稿，按 date、slot 升序，不计入订单、买菜和销量。 */
+  planSlots: PlanSlot[];
   /** 待吃订单的买菜勾选 */
   bought: BoughtMark[];
   /** 菜品累计销量（份数） */
@@ -113,10 +128,31 @@ export type RequestOp =
       items: { dishId: string; qty: number }[];
     }
   | { type: "deleteMeal"; reqId: string; mealId: string }
+  /** 新建用 rev=0，编辑带打开时的 slotId、rev，空明细表示删除。 */
+  | {
+      type: "savePlan";
+      reqId: string;
+      date: string;
+      slot: Slot;
+      slotId?: string;
+      rev: number;
+      items: PlanItem[];
+    }
+  /** 仅消费指定版本的草稿。同餐有单时，须明确指定所见最早单及其版本才合并。 */
+  | {
+      type: "confirmPlan";
+      reqId: string;
+      slotId: string;
+      rev: number;
+      mergeTarget?: Pick<Meal, "id" | "rev">;
+    }
   /** 勾选 / 取消勾选买菜清单里的一项（合并后的食材可能涉及多张订单） */
   | ({ type: "buy"; reqId: string } & BoughtChange);
 
 export type ClientMessage = CartOp | RequestOp | { type: "pull" };
+
+/** occupied、expired 表示跳过该餐，草稿原样保留。 */
+export type RequestError = "conflict" | "forbidden" | "invalid" | "not_found" | "occupied" | "expired";
 
 export type ServerMessage =
   | ({ type: "snapshot" } & Snapshot)
@@ -128,13 +164,13 @@ export type ServerMessage =
       type: "ack";
       reqId: string;
       ok: boolean;
-      /** 勾选成功时对应的状态序号，包括同号重试。 */
+      /** 勾选或周菜谱操作成功时对应的状态序号，包括同号重试。 */
       seq?: number;
       /** ok=false 时：给人看的原因 */
       reason?: string;
       /** 冲突等可识别的失败 */
-      code?: "conflict" | "forbidden" | "invalid" | "not_found";
-      /** placeOrder / saveMeal 成功后订单的 id（合并时是目标单） */
+      code?: RequestError;
+      /** placeOrder / saveMeal / confirmPlan 成功后订单的 id（合并时是目标单） */
       mealId?: string;
     }
   | { type: "denied"; reason: string }
