@@ -8,12 +8,12 @@ import { toast } from "sonner";
 import { CUSTOM_CONFIGS } from "@/data/custom-options";
 import { getDish } from "@/data/dishes";
 import { catTheme, NON_MEAL, spicyLabel } from "@/lib/theme";
-import { useCustomModal } from "@/lib/custom-modal-store";
 import { useCart } from "@/lib/store";
 import { useDishRatings } from "@/lib/dish-rating-store";
 import { useDishSheet } from "@/lib/ui-store";
 import { haptic } from "@/lib/utils";
 import { useGuard } from "@/lib/use-guard";
+import { openCustomOrder } from "./custom-option-drawer";
 import { customLabel } from "./dish-action";
 import { DishThumb } from "./dish-thumb";
 
@@ -34,9 +34,13 @@ export function DishSheet() {
     });
     return () => cancelAnimationFrame(id);
   }, [dishId, focus]);
-  const openCustom = useCustomModal((s) => s.open);
   const add = useCart((s) => s.add);
   const [n, setN] = useState(1);
+
+  const closeSheet = () => {
+    close();
+    setN(1);
+  };
 
   const dish = dishId ? getDish(dishId) : undefined;
   const isCustomizable = dishId ? !!CUSTOM_CONFIGS[dishId] : false;
@@ -49,7 +53,7 @@ export function DishSheet() {
     haptic();
     add(dish.id, n);
     toast(n > 1 ? `已加入 ${n} 份 · ${dish.name}` : `已加入 · ${dish.name}`);
-    close();
+    closeSheet();
   }, 800);
   const t = dish ? catTheme[dish.category] : null;
   // 买现成 / 出去吃的条目没有食材，做法只有一句话，不按步骤编号排
@@ -59,8 +63,7 @@ export function DishSheet() {
     <Drawer.Root
       open={!!dish}
       onOpenChange={(o) => {
-        if (!o) close();
-        setN(1);
+        if (!o) closeSheet();
       }}
       repositionInputs={false}
       scrollLockTimeout={0}
@@ -229,8 +232,8 @@ export function DishSheet() {
                     <button
                       type="button"
                       onClick={() => {
-                        close();
-                        if (dish) openCustom(dish.id);
+                        closeSheet();
+                        openCustomOrder(dish.id, n);
                       }}
                       className="flex flex-1 items-center justify-center gap-1.5 rounded-full bg-accent py-3 text-[14px] font-medium tracking-wide text-white transition active:scale-[0.98]"
                     >

@@ -3,6 +3,7 @@
 import { useState } from "react";
 import Image from "next/image";
 import { Drawer } from "vaul";
+import { create } from "zustand";
 import { BowlFood, Check } from "@phosphor-icons/react";
 import { toast } from "sonner";
 import { CUSTOM_CONFIGS } from "@/data/custom-options";
@@ -14,10 +15,19 @@ import { useCart } from "@/lib/store";
 import { haptic } from "@/lib/utils";
 import { useGuard } from "@/lib/use-guard";
 
+// 详情页选的是本次加点份数。按抽屉打开序号绑定，取消后再从点菜单改规格不会沿用。
+const useSheetOrder = create<{ seq: number; qty: number } | null>(() => null);
+
+export function openCustomOrder(dishId: string, qty: number) {
+  useCustomModal.getState().open(dishId);
+  useSheetOrder.setState({ seq: useCustomModal.getState().seq, qty });
+}
+
 export function CustomOptionDrawer() {
   const dishId = useCustomModal((s) => s.dishId);
   const visible = useCustomModal((s) => s.visible);
   const seq = useCustomModal((s) => s.seq);
+  const qty = useSheetOrder((order) => (order?.seq === seq ? order.qty : undefined));
   const close = useCustomModal((s) => s.close);
   const clear = useCustomModal((s) => s.clear);
 
@@ -27,20 +37,25 @@ export function CustomOptionDrawer() {
     <CustomOptionDrawerContent
       key={seq}
       dishId={dishId}
+      qty={qty}
       visible={visible}
       close={close}
-      clear={clear}
+      clear={() => {
+        if (useCustomModal.getState().seq === seq) clear();
+      }}
     />
   );
 }
 
 function CustomOptionDrawerContent({
   dishId,
+  qty,
   visible,
   close,
   clear,
 }: {
   dishId: string;
+  qty?: number;
   visible: boolean;
   close: () => void;
   clear: () => void;
@@ -49,6 +64,7 @@ function CustomOptionDrawerContent({
   const setChoice = useCustomStore((s) => s.setChoice);
   const add = useCart((s) => s.add);
   const inCart = useCart((s) => s.items.some((i) => i.dishId === dishId));
+  const addQty = qty ?? (inCart ? 0 : 1);
 
   const cfg = CUSTOM_CONFIGS[dishId];
   const dish = getDish(dishId);
@@ -96,9 +112,9 @@ function CustomOptionDrawerContent({
     }
 
     setChoice(dishId, form);
-    if (!inCart) {
-      add(dishId, 1);
-      toast(`已加入 · ${dish.name}`);
+    if (addQty > 0) {
+      add(dishId, addQty);
+      toast(addQty > 1 ? `已加入 ${addQty} 份 · ${dish.name}` : `已加入 · ${dish.name}`);
     } else {
       toast(`已更新 · ${dish.name} 的规格`);
     }
@@ -265,7 +281,10 @@ function CustomOptionDrawerContent({
               onClick={onConfirm}
               className="flex w-full items-center justify-center gap-2 rounded-full bg-accent py-3 text-[14px] font-medium tracking-wider text-white transition active:scale-[0.99]"
             >
-              <span>{inCart ? "确认修改" : "加入点菜单"}</span>
+              <span>
+                {addQty > 0 ? "加入点菜单" : "确认修改"}
+                {qty !== undefined && ` · ${qty} 份`}
+              </span>
             </button>
           </div>
         </Drawer.Content>
