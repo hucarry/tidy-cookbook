@@ -15,11 +15,13 @@ import {
   type CartOp,
   type Meal,
   type MealItem,
+  type PlanItem,
+  type PlanSlot,
   type RequestOp,
   type Snapshot,
 } from "./protocol";
 
-export type { BoughtMark, CartItem, Meal, MealItem, Snapshot };
+export type { BoughtMark, CartItem, Meal, MealItem, PlanItem, PlanSlot, Snapshot };
 /** 点菜单操作（可离线排队），即协议里的 CartOp */
 export type Op = CartOp;
 
@@ -46,6 +48,8 @@ type CartState = {
   serverItems: CartItem[];
   /** 待吃订单（mealDate >= today），随快照实时同步 */
   meals: Meal[];
+  /** 本周及下周的草稿，只随完整快照更新 */
+  planSlots: PlanSlot[];
   /** 买菜清单里已勾选的 (订单, 食材)：服务端为准，叠上本地还没确认的勾选 */
   bought: BoughtMark[];
   /** 服务端快照与后续差量合并后的勾选 */
@@ -126,6 +130,7 @@ export const useCart = create<CartState>()(
         items: [],
         serverItems: [],
         meals: [],
+        planSlots: [],
         bought: [],
         serverBought: [],
         buyQueue: [],
@@ -213,6 +218,7 @@ export const useCart = create<CartState>()(
               serverItems,
               items: reconciled.items,
               meals: snap.meals ?? [],
+              planSlots: snap.planSlots ?? [],
               serverBought: snap.bought ?? [],
               // 本地还没确认的勾选继续叠在上面，快照再旧也不会把刚点的勾选盖回去
               bought: overlayBuys(snap.bought ?? [], s.buyQueue),
@@ -251,11 +257,13 @@ export const useCart = create<CartState>()(
     },
     {
       name: "caipu-cart",
+      // 本地缓存兼容旧格式，缺少 planSlots 时用空数组，保留 v3 的离线勾选队列。
       version: 3,
       // onDenied 是函数，不能进 localStorage
       partialize: (s) => ({
         items: s.items,
         meals: s.meals,
+        planSlots: s.planSlots,
         serverBought: s.serverBought,
         buyQueue: s.buyQueue,
         stats: s.stats,
@@ -280,6 +288,7 @@ export const useCart = create<CartState>()(
           ...p,
           items: (p.items ?? current.items).map(fixItem),
           meals: Array.isArray(p.meals) ? p.meals : [],
+          planSlots: Array.isArray(p.planSlots) ? p.planSlots : [],
           serverBought: Array.isArray(p.serverBought) ? p.serverBought.filter(isMark) : [],
           buyQueue: keepBuyJobs(p.buyQueue),
           bought: overlayBuys(

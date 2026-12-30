@@ -7,8 +7,9 @@
  *  2. duration 按 GB-s 计费。用 Hibernation API（acceptWebSocket 而非 accept），
  *     空闲时对象休眠，不产生 duration 费用。
  *
- * 数据分两层：
+ * 数据分三层：
  *  - 点菜单（cart_item）：随时可改，set / removeMany / clear 走离线队列，按 opId 去重和回执。
+ *  - 周菜谱（plan_slot + plan_item）：在线保存，确认时原子地从草稿转成订单，不扣点菜单。
  *  - 订单（meal + meal_item）：一个「就餐日期 + 餐别」一张。placeOrder / saveMeal / deleteMeal / buy
  *    必须在线、带 reqId、回 ack；reqId 记进 op_seen，重发不会重复执行。
  *
@@ -20,11 +21,13 @@ import { RAW } from "../src/data/raw";
 import { normalizeName } from "./auth";
 import { assembleMeals, ITEM_COLS, MEAL_COLS, type ItemRow, type MealRow as DbMealRow } from "./meals";
 import {
+  addDays,
   isMealDate,
   isMealOver,
   isSlot,
   mealDayOf,
   mealTitle,
+  weekdayOf,
 } from "../src/lib/meal-time";
 import {
   applyBoughtChange,
@@ -32,6 +35,9 @@ import {
   type BoughtChange,
   type BoughtMark,
   type CartItem,
+  type PlanItem,
+  type PlanSlot,
+  type RequestError,
   type RequestOp,
   type ServerMessage,
   type Snapshot,
@@ -67,23 +73,57 @@ type Attachment = {
 type Item = { dishId: string; qty: number };
 
 /** 订单类操作的处理结果，原样变成 ack */
-type Result = { ok: true; mealId?: string } | { ok: false; code?: "conflict" | "forbidden" | "invalid" | "not_found"; reason: string };
+type Result = { ok: true; mealId?: string } | { ok: false; code?: RequestError; reason: string };
 
 const OLD_VERSION = "页面已更新，请刷新";
 const BUSY = "服务器出错了，请重试";
 
 /** 校验并合并 items：dishId 必须存在，qty 必须是正整数；重复的菜份数相加。非法返回 null */
-function normItems(raw: unknown): Item[] | null {
+function normItems(raw: unknown, plan = false): PlanItem[] | null {
   if (!Array.isArray(raw)) return null;
-  const m = new Map<string, number>();
+  const m = new Map<string, PlanItem>();
   for (const it of raw) {
     if (!it || typeof it !== "object") return null;
-    const { dishId, qty } = it as { dishId?: unknown; qty?: unknown };
+    const { dishId, qty, note, options } = it as Partial<PlanItem>;
     if (typeof dishId !== "string" || !DISH_NAME.has(dishId)) return null;
     if (typeof qty !== "number" || !Number.isSafeInteger(qty) || qty <= 0) return null;
-    m.set(dishId, (m.get(dishId) ?? 0) + qty);
+    const prev = m.get(dishId);
+    const line: PlanItem = { dishId, qty: (prev?.qty ?? 0) + qty };
+    if (!Number.isSafeInteger(line.qty)) return null;
+    if (plan) {
+      if (note !== undefined && typeof note !== "string") return null;
+      if (options !== undefined && typeof options !== "string") return null;
+      if (prev && (prev.note !== note || prev.options !== options)) return null;
+      line.note = note;
+      line.options = options;
+    }
+    m.set(dishId, line);
   }
-  return [...m].map(([dishId, qty]) => ({ dishId, qty }));
+  return [...m.values()];
+}
+
+/** 以餐饮日所在周的周一为起点，覆盖本周和下周，右端不含。 */
+function planWindow(today: string) {
+  const start = addDays(today, -((weekdayOf(today) + 6) % 7));
+  return { start, end: addDays(start, 14) };
+}
+
+type PlanRow = Omit<PlanSlot, "items"> & Item & { note: string | null; options: string | null };
+
+function assemblePlans(rows: PlanRow[]): PlanSlot[] {
+  const slots = new Map<string, PlanSlot>();
+  for (const { dishId, qty, note, options, ...row } of rows) {
+    let plan = slots.get(row.id);
+    if (!plan) {
+      plan = { ...row, updatedBy: normalizeName(row.updatedBy), items: [] };
+      slots.set(row.id, plan);
+    }
+    const item: PlanItem = { dishId, qty };
+    if (note !== null) item.note = note;
+    if (options !== null) item.options = options;
+    plan.items.push(item);
+  }
+  return [...slots.values()];
 }
 
 type MealRow = {
@@ -152,7 +192,8 @@ export class KitchenDO implements DurableObject {
   private async reload(today = mealDayOf(Date.now()), resume = false): Promise<Snapshot> {
     const K = this.kitchenId;
     const db = this.env.DB;
-    const [items, meals, mealItems, bought, stats] = await db.batch([
+    const { start, end } = planWindow(today);
+    const [items, meals, mealItems, bought, stats, plans] = await db.batch([
       db
         .prepare(
           `SELECT c.dish_id AS dishId, c.qty, c.added_at AS addedAt,
@@ -188,6 +229,15 @@ export class KitchenDO implements DurableObject {
         )
         .bind(K, today),
       db.prepare(`SELECT dish_id AS dishId, order_count AS count FROM dish_stat WHERE kitchen_id = ?`).bind(K),
+      db.prepare(
+        `SELECT p.id, p.date, p.meal_type AS slot, p.rev, p.updated_at AS updatedAt,
+                p.updated_by AS updatedById, u.display_name AS updatedBy,
+                i.dish_id AS dishId, i.qty, i.note, i.options
+           FROM plan_slot p JOIN plan_item i ON i.slot_id = p.id
+           LEFT JOIN user u ON u.id = p.updated_by
+          WHERE p.kitchen_id = ? AND p.date >= ? AND p.date < ?
+          ORDER BY p.date, p.meal_type, i.id`,
+      ).bind(K, start, end),
     ]);
 
     const mealList = assembleMeals(
@@ -202,6 +252,7 @@ export class KitchenDO implements DurableObject {
       today,
       items: (items.results ?? []) as CartItem[],
       meals: mealList,
+      planSlots: assemblePlans((plans.results ?? []) as PlanRow[]),
       bought: (bought.results ?? []) as BoughtMark[],
       stats: statMap,
     };
@@ -243,7 +294,7 @@ export class KitchenDO implements DurableObject {
     server.serializeAttachment(attachment);
     this.state.acceptWebSocket(server);
 
-    // v3 的勾选只发差量，旧页面必须先升级，不能继续用快照猜测点菜单回执。
+    // v4 快照含周菜谱。旧连接在读写和广播前都要先升级。
     if ((attachment.v ?? 0) < PROTOCOL_VERSION) this.tooOld(server, attachment);
     else await this.enqueue(async () => this.sendSnapshot(server, await this.load()));
 
@@ -303,7 +354,8 @@ export class KitchenDO implements DurableObject {
       return;
     }
 
-    const isRequest = type === "placeOrder" || type === "saveMeal" || type === "deleteMeal" || type === "buy";
+    const isRequest = type === "placeOrder" || type === "saveMeal" || type === "deleteMeal" || type === "buy"
+      || type === "savePlan" || type === "confirmPlan";
     const isCart = type === "set" || type === "removeMany" || type === "clear";
     if (!isRequest && !isCart) {
       if (typeof op.opId === "string") this.send(ws, { type: "reject", opId: op.opId, code: "invalid", reason: "未知操作" });
@@ -417,8 +469,9 @@ export class KitchenDO implements DurableObject {
   /** 去重 → 执行 → 广播新状态 → 回 ack */
   private async handleRequest(ws: WebSocket, op: RequestOp, who: Attachment, snap: Snapshot) {
     const reqId = op.reqId;
+    const withSeq = op.type === "buy" || op.type === "savePlan" || op.type === "confirmPlan";
     const ack = (r: Result) => this.send(ws, {
-      type: "ack", reqId, ...r, ...(op.type === "buy" && r.ok ? { seq: snap.seq } : {}),
+      type: "ack", reqId, ...r, ...(withSeq && r.ok ? { seq: this.snap?.seq } : {}),
     });
 
     const seen = await this.seen(reqId);
@@ -440,6 +493,12 @@ export class KitchenDO implements DurableObject {
       case "deleteMeal":
         r = await this.deleteMeal(op, who, snap);
         break;
+      case "savePlan":
+        r = await this.savePlan(op, who, snap);
+        break;
+      case "confirmPlan":
+        r = await this.confirmPlan(op, who, snap);
+        break;
       case "buy":
         return ack(await this.buy(op, snap));
     }
@@ -455,6 +514,9 @@ export class KitchenDO implements DurableObject {
         ack({ ok: false, reason: "已写入，暂未同步，请重试刷新" });
         return;
       }
+    } else if (this.broadcastPending) {
+      // 例如切日后的首条消息确认了已过期的宵夜。跳过操作也要先同步新餐饮日。
+      this.broadcast();
     }
     ack(r);
   }
@@ -510,6 +572,151 @@ export class KitchenDO implements DurableObject {
       .bind(this.kitchenId, date, slot, excludeId)
       .first<{ id: string }>();
     return r?.id ?? null;
+  }
+
+  /**
+   * 串行队列已按快照检查版本。写入时再向 D1 核对一次，防止快照之外的变动：
+   * 版本不符时子查询返回 NULL，op_seen.kitchen_id 的 NOT NULL 约束令整批回滚。
+   * 确认时还要保证最早单仍是指定版本，未指定目标则必须仍然无单。
+   */
+  private planSeen(
+    reqId: string,
+    plan: PlanSlot,
+    now: number,
+    confirm?: { mealId: string; target?: { id: string; rev: number } },
+  ) {
+    // 行值用 IS 比较，无单时子查询与预期值同为 (NULL, NULL)。
+    const checkMeal = confirm ? `
+      AND (SELECT m.id, m.rev FROM meal m
+            WHERE m.kitchen_id = p.kitchen_id AND m.meal_date = p.date AND m.slot = p.meal_type
+            ORDER BY m.ordered_at, m.id LIMIT 1) IS (?, ?)` : "";
+    const args = confirm ? [confirm.target?.id ?? null, confirm.target?.rev ?? null] : [];
+    return this.env.DB.prepare(
+      `INSERT INTO op_seen (op_id, kitchen_id, meal_id, at)
+       VALUES (?, (SELECT p.kitchen_id FROM plan_slot p
+                    WHERE p.kitchen_id = ? AND p.id = ? AND p.rev = ? ${checkMeal}), ?, ?)`,
+    ).bind(reqId, this.kitchenId, plan.id, plan.rev, ...args, confirm?.mealId ?? null, now);
+  }
+
+  private async savePlan(
+    op: Extract<RequestOp, { type: "savePlan" }>,
+    who: Attachment,
+    snap: Snapshot,
+  ): Promise<Result> {
+    if (!isMealDate(op.date) || !isSlot(op.slot) || !Number.isSafeInteger(op.rev) || op.rev < 0)
+      return { ok: false, code: "invalid", reason: "计划日期、餐别或版本有误" };
+    const now = Date.now();
+    const today = mealDayOf(now);
+    if (isMealOver(op.date, op.slot, now, today))
+      return { ok: false, code: "expired", reason: "已过饭点，已跳过这餐" };
+    if (op.date >= planWindow(today).end)
+      return { ok: false, code: "invalid", reason: "只能安排本周和下周的餐" };
+
+    const plan = snap.planSlots.find((p) => p.date === op.date && p.slot === op.slot);
+    if (plan?.id !== op.slotId || (plan?.rev ?? 0) !== op.rev)
+      return { ok: false, code: "conflict", reason: "这餐的计划已变更，请重新查看" };
+    const items = normItems(op.items, true);
+    if (!items || (!plan && !items.length)) return { ok: false, code: "invalid", reason: "计划菜品有误" };
+
+    const db = this.env.DB;
+    const id = plan?.id ?? crypto.randomUUID();
+    const stmts: D1PreparedStatement[] = [];
+    if (!plan) {
+      stmts.push(
+        db.prepare(
+          `INSERT INTO plan_slot (id, kitchen_id, date, meal_type, updated_by, updated_at) VALUES (?,?,?,?,?,?)`,
+        ).bind(id, this.kitchenId, op.date, op.slot, who.userId, now),
+        this.opSeen(op.reqId, null, now),
+      );
+    } else {
+      stmts.push(this.planSeen(op.reqId, plan, now));
+      if (items.length) {
+        stmts.push(
+          db.prepare(`UPDATE plan_slot SET rev = rev + 1, updated_by = ?, updated_at = ? WHERE id = ?`)
+            .bind(who.userId, now, id),
+          db.prepare(`DELETE FROM plan_item WHERE slot_id = ?`).bind(id),
+        );
+      } else {
+        // ON DELETE CASCADE 一起清掉明细。
+        stmts.push(db.prepare(`DELETE FROM plan_slot WHERE id = ?`).bind(id));
+      }
+    }
+    if (items.length) {
+      stmts.push(db.prepare(
+        `INSERT INTO plan_item (slot_id, dish_id, qty, note, options)
+         SELECT ?, json_extract(value, '$.dishId'), json_extract(value, '$.qty'),
+                json_extract(value, '$.note'), json_extract(value, '$.options')
+           FROM json_each(?) ORDER BY key`,
+      ).bind(id, JSON.stringify(items)));
+    }
+    await db.batch(stmts);
+    return { ok: true };
+  }
+
+  private async confirmPlan(
+    op: Extract<RequestOp, { type: "confirmPlan" }>,
+    who: Attachment,
+    snap: Snapshot,
+  ): Promise<Result> {
+    const merge = op.mergeTarget;
+    if (typeof op.slotId !== "string" || !op.slotId || !Number.isSafeInteger(op.rev) || op.rev < 1
+      || (merge !== undefined && (!merge || typeof merge.id !== "string" || !merge.id
+        || !Number.isSafeInteger(merge.rev) || merge.rev < 0)))
+      return { ok: false, code: "invalid", reason: "计划或合并目标有误" };
+
+    const plan = snap.planSlots.find((p) => p.id === op.slotId);
+    if (!plan) return { ok: false, code: "not_found", reason: "这餐的计划已不存在或已确认" };
+    if (plan.rev !== op.rev) return { ok: false, code: "conflict", reason: "计划已变更，请重新确认" };
+    const now = Date.now();
+    const today = mealDayOf(now);
+    if (isMealOver(plan.date, plan.slot, now, today))
+      return { ok: false, code: "expired", reason: "已过饭点，已跳过这餐" };
+
+    // 快照按日期、餐别、ordered_at、id 排序，旧数据同餐多单时只选最早的一单。
+    const target = snap.meals.find((m) => m.mealDate === plan.date && m.slot === plan.slot);
+    if (target && !merge) return { ok: false, code: "occupied", reason: "这餐已有订单，已跳过" };
+    if (merge && (merge.id !== target?.id || merge.rev !== target.rev))
+      return { ok: false, code: "conflict", reason: "合并目标已变更，请重新确认" };
+
+    // 仅消费持久化的明细，不接受客户端临时更改菜品或份数。
+    const items = normItems(plan.items);
+    if (!items?.length) return { ok: false, code: "invalid", reason: "计划中的菜品已失效，请重新编辑" };
+    const previous = new Map(target?.items.map((i) => [i.dishId, i.qty]));
+    if (items.some((it) => !Number.isSafeInteger((previous.get(it.dishId) ?? 0) + it.qty)
+      || !Number.isSafeInteger((snap.stats[it.dishId] ?? 0) + it.qty)))
+      return { ok: false, code: "invalid", reason: "份数过多" };
+
+    const db = this.env.DB;
+    const mealId = target?.id ?? crypto.randomUUID();
+    const stmts = [this.planSeen(op.reqId, plan, now, { mealId, target })];
+    if (target) {
+      stmts.push(
+        db.prepare(`UPDATE meal SET rev = rev + 1, updated_at = ? WHERE id = ?`).bind(now, mealId),
+        this.filterBought(mealId, "remove", ingredientsOf(items.map((it) => it.dishId))),
+      );
+    } else {
+      stmts.push(db.prepare(
+        `INSERT INTO meal (id, kitchen_id, ordered_by, ordered_at, meal_date, slot, rev, updated_at)
+         VALUES (?,?,?,?,?,?,1,?)`,
+      ).bind(mealId, this.kitchenId, who.userId, now, plan.date, plan.slot, now));
+    }
+    // 直接在 D1 中批量复制，保留原有 added_by；只给新增份数记销量。
+    stmts.push(
+      db.prepare(
+        `INSERT INTO meal_item (meal_id, dish_id, qty, added_by)
+         SELECT ?, dish_id, qty, ? FROM plan_item WHERE slot_id = ? ORDER BY id
+         ON CONFLICT(meal_id, dish_id) DO UPDATE SET qty = qty + excluded.qty`,
+      ).bind(mealId, who.userId, plan.id),
+      db.prepare(
+        `INSERT INTO dish_stat (kitchen_id, dish_id, order_count)
+         SELECT ?, dish_id, qty FROM plan_item WHERE slot_id = ?
+         ON CONFLICT(kitchen_id, dish_id) DO UPDATE SET order_count = order_count + excluded.order_count`,
+      ).bind(this.kitchenId, plan.id),
+      db.prepare(`DELETE FROM plan_slot WHERE id = ?`).bind(plan.id),
+    );
+    await db.batch(stmts);
+    this.notify(who, "点好", plan.date, plan.slot, today, items);
+    return { ok: true, mealId };
   }
 
   private async placeOrder(
@@ -845,6 +1052,11 @@ export class KitchenDO implements DurableObject {
     const msg = JSON.stringify(message);
     for (const ws of this.state.getWebSockets()) {
       try {
+        const who = (ws.deserializeAttachment() ?? {}) as Attachment;
+        if ((who.v ?? 0) < PROTOCOL_VERSION) {
+          this.tooOld(ws, who);
+          continue;
+        }
         ws.send(msg);
       } catch {
         /* 连接已断，忽略 */
