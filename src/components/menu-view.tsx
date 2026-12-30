@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { MagnifyingGlass, X } from "@phosphor-icons/react";
 import { glideScroll, windowScroller } from "@/lib/glide-scroll";
 import { useDishRatings } from "@/lib/dish-rating-store";
@@ -9,17 +9,30 @@ import { categories, dishes, getDish, sections } from "@/data/dishes";
 import type { SubId } from "@/data/types";
 import { searchDishes } from "@/lib/search";
 import { useCart } from "@/lib/store";
+import { useTabs } from "@/lib/tab-store";
 import { catTheme } from "@/lib/theme";
 import { cn, haptic } from "@/lib/utils";
 import {
+  cancelIdlePreload,
   hasImage,
   preloadPriorityImages,
   scheduleIdlePreload,
 } from "@/lib/images";
 import { DishCard } from "./dish-card";
 
+function subscribeVisibility(notify: () => void) {
+  document.addEventListener("visibilitychange", notify);
+  return () => document.removeEventListener("visibilitychange", notify);
+}
 
 export function MenuView() {
+  const menuActive = useTabs((s) => s.activeTab === "menu");
+  const pageVisible = useSyncExternalStore(
+    subscribeVisibility,
+    () => document.visibilityState === "visible",
+    () => false,
+  );
+  const visible = menuActive && pageVisible;
   const [q, setQ] = useState("");
   const [active, setActive] = useState<SubId>(sections[0].key as SubId);
   const searching = q.trim().length > 0;
@@ -28,6 +41,7 @@ export function MenuView() {
   /** 点击跳转期间锁住滚动高亮，滚到目标位置（或超时、用户触屏）才解锁 */
   const lockRef = useRef<{ y: number; until: number } | null>(null);
   const glideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const glideFrame = useRef<number | null>(null);
 
   /** 每个小类点了几「样」菜（去重后的品种数，不是份数）。
    *  份数已由底部购物车角标承担，这里显示品种数才不重复。 */
@@ -44,8 +58,8 @@ export function MenuView() {
   // 菜品卡上的平均分：进入菜单页时拉一次
   const refreshRatings = useDishRatings((s) => s.refresh);
   useEffect(() => {
-    void refreshRatings();
-  }, [refreshRatings]);
+    if (visible) void refreshRatings();
+  }, [visible, refreshRatings]);
 
   const results = useMemo(() => (searching ? searchDishes(dishes, q) : []), [q, searching]);
 
@@ -62,6 +76,8 @@ export function MenuView() {
   }, []);
 
   const cancelGlide = useCallback(() => {
+    if (glideFrame.current !== null) cancelAnimationFrame(glideFrame.current);
+    glideFrame.current = null;
     if (glideTimer.current) clearTimeout(glideTimer.current);
     glideTimer.current = null;
     lockRef.current = null;
@@ -69,7 +85,7 @@ export function MenuView() {
 
   // 滚动高亮：顶端越过搜索栏底边的最后一个小类即当前小类
   useEffect(() => {
-    if (searching) return;
+    if (!visible || searching) return;
     const onScroll = () => {
       const lock = lockRef.current;
       if (lock) {
@@ -99,26 +115,29 @@ export function MenuView() {
       window.removeEventListener("touchstart", cancelGlide);
       window.removeEventListener("wheel", cancelGlide);
     };
-  }, [searching, cancelGlide]);
+  }, [visible, searching, cancelGlide]);
 
-  useEffect(() => cancelGlide, [cancelGlide]);
+  useEffect(() => {
+    if (visible) return cancelGlide;
+  }, [visible, cancelGlide]);
 
   /** 跳到小类：近处直接平滑滚；远处先定位到目标前 GLIDE_PX，再平滑滚完这一段 */
   const glideTo = useCallback(
     (key: string) => {
       const y = sectionY(key);
       if (y === null) return false;
-      cancelGlide();
       glideTimer.current = glideScroll(windowScroller, y, () => sectionY(key), (top) => {
         lockRef.current = { y: top, until: Date.now() + 1000 };
       });
       return true;
     },
-    [sectionY, cancelGlide],
+    [sectionY],
   );
 
   const jump = useCallback(
     (key: SubId) => {
+      if (!visible) return;
+      cancelGlide();
       haptic(8);
       setActive(key);
 
@@ -134,14 +153,19 @@ export function MenuView() {
       // 搜索状态下分类列表没渲染：先清空搜索，等列表出来再跳
       if (glideTo(key)) return;
       setQ("");
-      requestAnimationFrame(() => requestAnimationFrame(() => glideTo(key)));
+      glideFrame.current = requestAnimationFrame(() => {
+        glideFrame.current = requestAnimationFrame(() => {
+          glideFrame.current = null;
+          glideTo(key);
+        });
+      });
     },
-    [glideTo],
+    [visible, cancelGlide, glideTo],
   );
 
   // 停留后空闲预热下一个小类的图片
   useEffect(() => {
-    if (searching) return;
+    if (!visible || searching) return;
     const i = sections.findIndex((s) => s.key === active);
     const next = sections[i + 1];
     if (i < 0 || !next) return;
@@ -149,7 +173,8 @@ export function MenuView() {
       next.dishes.filter((d) => hasImage(d.id)).map((d) => d.image),
       2,
     );
-  }, [active, searching]);
+    return cancelIdlePreload;
+  }, [visible, active, searching]);
 
   return (
     <div className="relative">
@@ -248,7 +273,7 @@ export function MenuView() {
               </p>
               <div className="space-y-2">
                 {results.map((d, index) => (
-                  <DishCard key={d.id} dish={d} priority={index < 6} />
+                  <DishCard key={d.id} dish={d} priority={visible && index < 6} />
                 ))}
               </div>
               {results.length === 0 && (
@@ -282,7 +307,7 @@ export function MenuView() {
                       <DishCard
                         key={d.id}
                         dish={d}
-                        priority={s.key === active && index < 6}
+                        priority={visible && s.key === active && index < 6}
                       />
                     ))}
                   </div>
