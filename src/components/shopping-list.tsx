@@ -3,7 +3,7 @@
 import { useMemo } from "react";
 import { Check, CopySimple, Minus } from "@phosphor-icons/react";
 import { toast } from "sonner";
-import { buy } from "@/lib/meal-actions";
+import { buy, drainBuys, newReqId } from "@/lib/meal-actions";
 import type { Meal } from "@/lib/protocol";
 import { buildMealShoppingList, isBought, type MealShopItem } from "@/lib/shopping";
 import { useCart } from "@/lib/store";
@@ -17,16 +17,31 @@ import { GroupCard, GroupRow } from "./grouped-list";
  */
 export function useShoppingData(meals: Meal[]) {
   const bought = useCart((s) => s.bought);
-  const groups = useMemo(() => buildMealShoppingList(meals), [meals]);
+  const buyQueue = useCart((s) => s.buyQueue);
+  const { groups, items, showSource } = useMemo(() => {
+    const groups = buildMealShoppingList(meals);
+    // 清单已跨组按食材名合并，同名食材只占一行。
+    const items = new Map<string, MealShopItem>();
+    for (const group of groups) {
+      for (const item of group.items) items.set(item.name, item);
+    }
+    const dishIds = new Set(meals.flatMap((m) => m.items.map((i) => i.dishId)));
+    return { groups, items, showSource: dishIds.size > 1 };
+  }, [meals]);
+
   return useMemo(() => {
-    const buyGroups = groups;
-    const total = buyGroups.reduce((n, g) => n + g.items.length, 0);
-    const done = buyGroups.reduce(
-      (n, g) => n + g.items.filter((i) => isBought(i, bought)).length,
-      0,
-    );
-    return { groups, buyGroups, total, done, bought };
-  }, [groups, bought]);
+    const checked = new Set<string>();
+    for (const item of items.values()) {
+      if (isBought(item, bought)) checked.add(item.name);
+    }
+    // 「全部」下勾选后可能切到某一天，反之亦然。只计与当前行订单有交集的勾选或取消。
+    const pending = new Set<string>();
+    for (const job of buyQueue) {
+      const item = items.get(job.name);
+      if (item && job.mealIds.some((id) => item.mealIds.includes(id))) pending.add(job.name);
+    }
+    return { groups, showSource, total: items.size, done: checked.size, checked, pending };
+  }, [groups, items, showSource, bought, buyQueue]);
 }
 
 /** 分割线缩进：行内左边距 14 + 勾选圈 20 + 间距 10 */
@@ -35,13 +50,10 @@ const ROW_INSET = 44;
 /**
  * 买菜清单：只汇总传进来的订单（备菜页已按日期筛好），勾选状态实时同步给所有人。
  * 样式是 iOS 分组列表：组标题在卡片外，卡片内一行一样食材。
- * 顺序固定，勾选只改勾选圈和删除线，行高、位置都不变；「用于 N 道」点开看来源；调料默认展开。
+ * 顺序固定，勾选不改变行高和位置；多道菜时在食材下方显示来源。
  */
-export function ShoppingList({ meals }: { meals: Meal[] }) {
-  // 所有订单加起来只有一道菜时，记下它（行内就不再逐行写菜名）
-  const dishIds = new Set(meals.flatMap((m) => m.items.map((i) => i.dishId)));
-  const singleDish = dishIds.size === 1 ? [...dishIds][0] : null;
-  const { groups, buyGroups, total, bought } = useShoppingData(meals);
+export function ShoppingList({ data }: { data: ReturnType<typeof useShoppingData> }) {
+  const { groups, showSource, total, done, checked, pending } = data;
 
   const copy = useGuard(async () => {
     const text = groups
@@ -56,26 +68,25 @@ export function ShoppingList({ meals }: { meals: Meal[] }) {
   }, 1000);
 
   // 勾选状态全部来自 store.bought（服务端快照 + 本地还没确认的勾选），这里不再另存状态
-  const setItem = (item: MealShopItem, next: boolean) => buy(item.mealIds, item.name, next);
   const toggle = (item: MealShopItem, on: boolean) => {
     haptic(6);
-    setItem(item, !on);
+    buy(item.mealIds, item.name, !on);
   };
-  // 整组：没全勾就全勾上，已经全勾了就全取消
-  const toggleGroup = (items: MealShopItem[]) => {
+  // 仍按食材独立入队、重试和确认。整组入队后只扫描一次发送队列。
+  const toggleGroup = (items: MealShopItem[], next: boolean) => {
     haptic(8);
-    const allOn = items.every(checked);
-    for (const it of items) if (checked(it) === allOn) setItem(it, !allOn);
+    const { queueBuy } = useCart.getState();
+    for (const { name, mealIds } of items) {
+      if (checked.has(name) === next) continue;
+      queueBuy({ type: "buy", reqId: newReqId(), mealIds, name, done: next });
+    }
+    drainBuys();
   };
-  function checked(it: MealShopItem) {
-    return isBought(it, bought);
-  }
 
   if (groups.length === 0) {
     return <p className="py-14 text-center text-[13px] text-ink-3">这几餐没有要买的食材</p>;
   }
 
-  const done = buyGroups.reduce((n, g) => n + g.items.filter(checked).length, 0);
   const allDone = total > 0 && done >= total;
 
   return (
@@ -96,6 +107,13 @@ export function ShoppingList({ meals }: { meals: Meal[] }) {
                   <span className="tabular-nums">{total}</span>
                 </>
               )}
+              <span role="status">
+                {pending.size > 0 && (
+                  <span className="rounded-full bg-caramel-soft px-2 py-0.5 text-[11px] tabular-nums text-ink-2">
+                    {pending.size} 项待同步
+                  </span>
+                )}
+              </span>
             </p>
             <button
               type="button"
@@ -123,34 +141,33 @@ export function ShoppingList({ meals }: { meals: Meal[] }) {
       )}
 
       <div className="flex flex-col gap-5">
-        {buyGroups.map((g) => {
+        {groups.map((g) => {
           // 顺序固定（用得多的在前），勾选不改变位置
-          const ordered = g.items;
-          const had = ordered.filter(checked);
+          const groupDone = g.items.filter((it) => checked.has(it.name)).length;
           return (
             <section key={g.group}>
               <GroupHeader
                 title={g.group}
-                done={had.length}
+                done={groupDone}
                 total={g.items.length}
-                onToggle={() => toggleGroup(g.items)}
+                onToggle={(next) => toggleGroup(g.items, next)}
               />
               <GroupCard>
-                {ordered.map((it, idx) => (
+                {g.items.map((it, idx) => (
                   <ShopRow
                     key={it.name}
                     item={it}
-                    last={idx === ordered.length - 1}
-                    on={checked(it)}
+                    last={idx === g.items.length - 1}
+                    on={checked.has(it.name)}
+                    pending={pending.has(it.name)}
                     onToggle={toggle}
-                    showSource={singleDish === null}
+                    showSource={showSource}
                   />
                 ))}
               </GroupCard>
             </section>
           );
         })}
-
       </div>
     </div>
   );
@@ -160,12 +177,14 @@ function ShopRow({
   item,
   last,
   on,
+  pending,
   onToggle,
   showSource,
 }: {
   item: MealShopItem;
   last: boolean;
   on: boolean;
+  pending: boolean;
   onToggle: (item: MealShopItem, on: boolean) => void;
   /** 清单只来自一道菜时不必每行重复写菜名 */
   showSource: boolean;
@@ -187,11 +206,16 @@ function ShopRow({
       >
         <span
           className={cn(
-            "grid size-5 shrink-0 place-items-center rounded-full border-[1.5px] transition",
+            "relative grid size-5 shrink-0 place-items-center rounded-full border-[1.5px] transition",
             on ? "border-accent bg-accent text-white" : "border-line-2",
           )}
         >
           {on && <Check size={11} weight="bold" />}
+          {pending && (
+            <span className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-caramel ring-2 ring-card">
+              <span className="sr-only">待同步</span>
+            </span>
+          )}
         </span>
         <span className="min-w-0 flex-1">
           <span
@@ -227,16 +251,16 @@ function GroupHeader({
   title: string;
   done: number;
   total: number;
-  onToggle: () => void;
+  onToggle: (next: boolean) => void;
 }) {
   const all = total > 0 && done >= total;
   const some = done > 0 && !all;
   return (
     <button
       type="button"
-      aria-pressed={all}
+      aria-pressed={some ? "mixed" : all}
       aria-label={`${title}，已买 ${done} / ${total}，点一下${all ? "全部取消" : "全部勾选"}`}
-      onClick={onToggle}
+      onClick={() => onToggle(!all)}
       className="flex min-h-11 w-full items-center gap-2.5 rounded-lg px-3.5 text-left transition active:bg-paper-2"
     >
       <span
