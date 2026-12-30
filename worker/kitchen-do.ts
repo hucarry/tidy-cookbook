@@ -591,7 +591,7 @@ export class KitchenDO implements DurableObject {
     if (orderKey !== op.reqId) stmts.push(this.opSeen(orderKey, mealId, now));
     await db.batch(stmts);
 
-    this.notify(who, "下单了", op.date, op.slot, snap.today, items);
+    this.notify(who, "点好", op.date, op.slot, snap.today, items);
     return { ok: true, mealId };
   }
 
@@ -798,10 +798,15 @@ export class KitchenDO implements DurableObject {
       .map((i) => `${DISH_NAME.get(i.dishId) ?? i.dishId}${i.qty > 1 ? `×${i.qty}` : ""}`)
       .join("、");
     const total = items.reduce((n, i) => n + i.qty, 0);
-    const name = who.name ?? "有人";
+    const rawName = who.name ?? "有人";
+    const isMouse = rawName === "xxl";
+    const name = isMouse ? "你的鼠宝" : rawName;
+    const emoji = isMouse ? "🐹" : "🍽️";
     const body = noDishes
-      ? `🍽️ ${name}${verb}【${title}】`
-      : `🍽️ ${name}${verb}【${title}】（共 ${total} 道）：${dishes}`;
+      ? `🥺 ${name}取消了【${title}】的菜单`
+      : verb === "改了"
+        ? `${emoji} ${name}改了【${title}】的菜单（共 ${total} 道）：${dishes}，记得看看哦～`
+        : `${emoji} ${name}点好【${title}】啦（共 ${total} 道）：${dishes}，快去看看呀～`;
     this.state.waitUntil(
       (async () => {
         try {
@@ -809,7 +814,7 @@ export class KitchenDO implements DurableObject {
             method: "POST",
             headers: { "Content-Type": "application/x-www-form-urlencoded" },
             body: new URLSearchParams({
-              title: `慧厨时光 · ${title}`,
+              title: `投喂小灶台 · ${title}`,
               body,
               group: "tidy-cookbook",
               level: "timeSensitive",
