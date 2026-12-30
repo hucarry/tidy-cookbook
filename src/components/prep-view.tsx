@@ -1,9 +1,10 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { CookingPot, type Icon } from "@phosphor-icons/react";
+import type { Icon } from "@phosphor-icons/react";
 import { motion, useMotionValueEvent, useTransform } from "motion/react";
-import { catIcon, prepTabIcon } from "@/lib/icons";
+import { getDish } from "@/data/dishes";
+import { catIcon, prepTabIcon, tabIcon } from "@/lib/icons";
 import { dayLabel, shortDate } from "@/lib/meal-time";
 import { deleteMeal } from "@/lib/meal-actions";
 import { usePrepUi, type PrepSeg } from "@/lib/prep-store";
@@ -11,7 +12,7 @@ import type { Meal } from "@/lib/protocol";
 import { useCart } from "@/lib/store";
 import { catTheme } from "@/lib/theme";
 import { useMealsSplit } from "@/lib/use-meals";
-import { useTabs } from "@/lib/tab-store";
+import { useTabs, type TabKey } from "@/lib/tab-store";
 import { ui } from "@/lib/ui";
 import { cn, haptic } from "@/lib/utils";
 import { MealTicket } from "./meal-ticket";
@@ -149,7 +150,7 @@ export function PrepView() {
             <DishGroups meals={shown} />
           </div>,
           <div key="shop" className="px-4 pt-3 pb-8">
-            <ShoppingList meals={shown} />
+            <ShoppingList data={shop} />
           </div>,
         ]}
       />
@@ -230,28 +231,45 @@ function DishGroups({ meals }: { meals: Meal[] }) {
 const FishIcon = catIcon.seafood;
 
 function Empty() {
+  // 和点菜单一样忽略已下架的菜，避免把人带到空的点菜单。
+  const hasDishes = useCart((s) => s.items.some((i) => i.qty > 0 && !!getDish(i.dishId)));
   const setActiveTab = useTabs((s) => s.setActiveTab);
+  const PrimaryIcon = hasDishes ? tabIcon.cart : tabIcon.menu;
+  const goTo = (tab: TabKey) => {
+    haptic(6);
+    setActiveTab(tab);
+  };
+
   return (
-    <div className="flex flex-col items-center justify-center px-8 text-center">
+    <div className="flex flex-col items-center justify-center px-4 text-center">
       <p className="flex items-center gap-1.5 font-display text-[18px] tracking-wider text-ink">
-        大厨摸鱼中
+        还没有要做的菜
         {/* 与菜单页「海鲜」分类同一个图标、同一个墨青色 */}
         <FishIcon size={20} weight="fill" color={catTheme.seafood.hex} style={{ opacity: 0.7 }} aria-hidden />
       </p>
       <p className="mt-2 text-[12.5px] leading-relaxed text-ink-3">
-        快去下单吧，大厨随时火力全开！
+        {hasDishes ? "点菜单里已有菜，下单后生成买菜清单。" : "去菜单挑几道菜，或随机抽一道试试。"}
       </p>
-      <button
-        type="button"
-        onClick={() => {
-          haptic(6);
-          setActiveTab("cart");
-        }}
-        className="mt-6 flex items-center gap-1.5 rounded-full bg-accent px-5 py-2.5 text-[13px] text-white transition active:scale-[0.97]"
-      >
-        <CookingPot size={15} weight="regular" />
-        去下单
-      </button>
+      <div className="mt-6 flex flex-wrap justify-center gap-2.5">
+        <button
+          type="button"
+          onClick={() => goTo(hasDishes ? "cart" : "menu")}
+          className="flex items-center gap-1.5 rounded-full bg-accent px-5 py-2.5 text-[13px] text-white transition active:scale-[0.97]"
+        >
+          <PrimaryIcon size={15} aria-hidden />
+          {hasDishes ? "去下单" : "去点菜"}
+        </button>
+        {!hasDishes && (
+          <button
+            type="button"
+            onClick={() => goTo("draw")}
+            className="flex items-center gap-1.5 rounded-full border border-line-2 bg-card px-5 py-2.5 text-[13px] text-ink transition active:scale-[0.97]"
+          >
+            <tabIcon.draw size={15} aria-hidden />
+            抽一道
+          </button>
+        )}
+      </div>
     </div>
   );
 }
