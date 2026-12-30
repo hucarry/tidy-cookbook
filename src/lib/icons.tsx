@@ -7,6 +7,8 @@ import {
   BowlFood,
   BowlSteam,
   Cake,
+  Camera,
+  CaretDown,
   Coffee,
   Cookie,
   CookingPot,
@@ -22,6 +24,7 @@ import {
   Grains,
   Hamburger,
   Heartbeat,
+  ImagesSquare,
   Knife,
   OrangeSlice,
   PintGlass,
@@ -88,6 +91,9 @@ export const prepTabIcon = {
 } satisfies Record<string, Icon>;
 
 export const metaIcon = {
+  camera: Camera,
+  album: ImagesSquare,
+  expand: CaretDown,
   spicy: Flame,
   tags: Tag,
   ingredients: Basket,

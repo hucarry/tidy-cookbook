@@ -6,11 +6,13 @@ import Link from "next/link";
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowCounterClockwise, CaretUp, SpinnerGap } from "@phosphor-icons/react";
 import { toast } from "sonner";
+import { Drawer } from "vaul";
 import { getDish } from "@/data/dishes";
 import { canDelete, useAuth } from "@/lib/auth-store";
 import { useConfirm } from "@/lib/confirm-store";
 import { deleteMeal } from "@/lib/meal-actions";
-import { shortDate } from "@/lib/meal-time";
+import { metaIcon } from "@/lib/icons";
+import { mealTitle, shortDate, slotName } from "@/lib/meal-time";
 import {
   getSinceDate,
   RANGE_OPTIONS,
@@ -24,11 +26,14 @@ import { fetchReviews } from "@/lib/review-actions";
 import { useMealsSplit } from "@/lib/use-meals";
 import { useTabs } from "@/lib/tab-store";
 import { ui } from "@/lib/ui";
+import { useBackClose } from "@/lib/use-back-close";
 import { cn, haptic } from "@/lib/utils";
 import { useGuard } from "@/lib/use-guard";
 import { AccountSheet } from "./account-sheet";
 import { Avatar } from "./avatar";
 import { CookingHeatmap } from "./cooking-heatmap";
+import { CookingLogGallery } from "./cooking-log-gallery";
+import { CookingLogSheet } from "./cooking-log-sheet";
 import { HeatmapDetail } from "./heatmap-detail-view";
 import { MealTicket } from "./meal-ticket";
 
@@ -36,6 +41,7 @@ export function HistoryView() {
   const me = useAuth((s) => s.me);
   const doLogout = useAuth((s) => s.logout);
   const [accountOpen, setAccountOpen] = useState(false);
+  const [logs, setLogs] = useState<{ meal?: Meal } | null>(null);
   const range = useHistory((s) => s.range);
   const cache = useHistory((s) => s.cache);
   const day = useHistory((s) => s.day);
@@ -242,7 +248,10 @@ export function HistoryView() {
       <header className="z-20 shrink-0 border-b border-line bg-paper/90 px-4 pt-4 pb-3 backdrop-blur-lg">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
-            <h1 className="font-display text-[22px] tracking-wider text-ink">订单</h1>
+            <div className="flex items-center gap-3">
+              <h1 className="font-display text-[22px] tracking-wider text-ink">订单</h1>
+              <HistoryLogsButton onClick={() => setLogs({})} />
+            </div>
             <div className="mt-1 min-h-[18px]">
               {currentBucket.loading && currentBucket.meals.length === 0 ? (
                 <div className="flex items-center gap-1.5 text-[11px] text-ink-3">
@@ -282,11 +291,11 @@ export function HistoryView() {
                   haptic(6);
                   setAccountOpen(true);
                 }}
-                className="flex shrink-0 items-center gap-2 rounded-full border border-line bg-card py-1 pr-3 pl-1 transition active:scale-95"
+                className="flex max-w-[38%] shrink-0 items-center gap-2 rounded-full border border-line bg-card py-1 pr-3 pl-1 transition active:scale-95"
               >
                 <Avatar name={me.displayName} className="size-[26px] text-[12px]" />
-                <span className="text-left leading-tight">
-                  <span className="block text-[12px] text-ink">{me.displayName}</span>
+                <span className="min-w-0 text-left leading-tight">
+                  <span className="block truncate text-[12px] text-ink">{me.displayName}</span>
                   <span className="block text-[9.5px] text-ink-3">
                     {me.role === "owner" ? "厨神" : "客人"}
                   </span>
@@ -356,6 +365,7 @@ export function HistoryView() {
                 canDeleteRecord={canDelete(me)}
                 onSelectDate={jumpToDate}
                 onOpenDetail={openDetail}
+                onOpenLogs={(meal) => setLogs({ meal })}
                 onScrollTop={onPaneScroll}
               />
             </div>
@@ -381,6 +391,9 @@ export function HistoryView() {
         )}
       </AnimatePresence>
 
+      {/* 各时间段和小票共用一个相册，按需加载，抽屉手势不传给横滑轨道。 */}
+      {logs && <HistoryLogs meal={logs.meal} onClose={() => setLogs(null)} />}
+
       {detailMounted &&
         createPortal(
           <AnimatePresence>
@@ -400,6 +413,54 @@ export function HistoryView() {
   );
 }
 
+function HistoryLogsButton({ meal, onClick }: { meal?: Meal; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      aria-haspopup="dialog"
+      aria-label={meal ? `查看${shortDate(meal.mealDate)}${slotName(meal.slot)}的相册` : "做菜记录"}
+      className={cn(ui.chip, ui.chipOff, meal && "px-2.5 max-[379px]:size-8 max-[379px]:p-0")}
+      onClick={onClick}
+    >
+      <metaIcon.album size={16} />
+      {meal ? <span className="max-[379px]:hidden">相册</span> : "做菜记录"}
+    </button>
+  );
+}
+
+function HistoryLogs({ meal, onClose }: { meal?: Meal; onClose: () => void }) {
+  const today = useCart((s) => s.today);
+  const [editing, setEditing] = useState(false);
+  useBackClose(true, onClose);
+  return (
+    <>
+      <Drawer.Root open onOpenChange={(open) => { if (!open) onClose(); }} repositionInputs={false}>
+        <Drawer.Portal>
+          <Drawer.Overlay className="fixed inset-0 z-50 bg-ink/35" />
+          <Drawer.Content
+            onOpenAutoFocus={(e) => e.preventDefault()}
+            className="fixed inset-x-0 bottom-0 z-50 mx-auto flex max-h-[90dvh] max-w-[520px] flex-col rounded-t-2xl border-t border-line bg-paper outline-none"
+          >
+            <div className="shrink-0 px-5 pt-3 pb-4">
+              <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-line-2" />
+              <Drawer.Title className="font-display text-[21px] tracking-wider text-ink">
+                {meal ? "本餐相册" : "做菜记录"}
+              </Drawer.Title>
+              <Drawer.Description className="mt-1 text-[12px] text-ink-2">
+                {meal ? mealTitle(meal.mealDate, meal.slot, today) : "厨房成员共享的照片、菜谱和封面"}
+              </Drawer.Description>
+            </div>
+            <div className="no-scrollbar min-h-0 overflow-y-auto overscroll-contain px-4 pb-[calc(1rem+env(safe-area-inset-bottom))]">
+              <CookingLogGallery mealId={meal?.id} onAdd={() => setEditing(true)} />
+            </div>
+          </Drawer.Content>
+        </Drawer.Portal>
+      </Drawer.Root>
+      <CookingLogSheet open={editing} onClose={() => setEditing(false)} mealId={meal?.id} />
+    </>
+  );
+}
+
 /** 单个时间段 Tab 的独立滚动页面 */
 function HistoryTabPane({
   rangeKey,
@@ -408,6 +469,7 @@ function HistoryTabPane({
   canDeleteRecord,
   onSelectDate,
   onOpenDetail,
+  onOpenLogs,
   onScrollTop,
 }: {
   rangeKey: HistoryRange;
@@ -416,6 +478,7 @@ function HistoryTabPane({
   canDeleteRecord: boolean;
   onSelectDate: (date: string) => void;
   onOpenDetail: () => void;
+  onOpenLogs: (meal: Meal) => void;
   onScrollTop: (key: HistoryRange, top: number) => void;
 }) {
   const loadMoreForRange = useHistory((s) => s.loadMoreForRange);
@@ -493,7 +556,7 @@ function HistoryTabPane({
       <div className="flex flex-col gap-3 pb-4">
         {meals.map((m) => (
           <div key={m.id} data-meal-date={m.mealDate} className="rounded-card">
-            <MealCard meal={m} canDelete={canDeleteRecord} />
+            <MealCard meal={m} canDelete={canDeleteRecord} onOpenLogs={onOpenLogs} />
           </div>
         ))}
       </div>
@@ -530,7 +593,11 @@ function HistoryTabPane({
   );
 }
 
-function MealCard({ meal, canDelete: allowed }: { meal: Meal; canDelete: boolean }) {
+function MealCard({ meal, canDelete: allowed, onOpenLogs }: {
+  meal: Meal;
+  canDelete: boolean;
+  onOpenLogs: (meal: Meal) => void;
+}) {
   const add = useCart((s) => s.add);
 
   const again = useGuard(() => {
@@ -545,8 +612,9 @@ function MealCard({ meal, canDelete: allowed }: { meal: Meal; canDelete: boolean
       meal={meal}
       enableReview={true}
       onDelete={allowed ? async () => (await deleteMeal(meal)).ok : undefined}
+      footerAction={<HistoryLogsButton meal={meal} onClick={() => onOpenLogs(meal)} />}
       againAction={
-        <button type="button" onClick={again} className={cn(ui.chip, ui.chipSoft)}>
+        <button type="button" onClick={again} className={cn(ui.chip, ui.chipSoft, "max-[359px]:px-2")}>
           <ArrowCounterClockwise size={12} weight="bold" />
           再点一次
         </button>

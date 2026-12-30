@@ -3,7 +3,9 @@
 import { Activity, Suspense, useEffect, useState } from "react";
 import dynamic from "next/dynamic";
 import { usePathname } from "next/navigation";
+import { connectCookingLogs } from "@/lib/cooking-log-store";
 import { useCustomModal } from "@/lib/custom-modal-store";
+import { clearDishCoverMap, setDishCoverMap } from "@/lib/dish-cover-map";
 import { getTabFromPath, useTabs, type TabKey } from "@/lib/tab-store";
 import { useDishSheet } from "@/lib/ui-store";
 
@@ -56,6 +58,8 @@ export function TabsHost() {
   useEffect(() => {
     initFromPath(initialPath);
   }, [initFromPath, initialPath]);
+
+  useEffect(() => connectCookingLogs({ setDishCoverMap, clearDishCoverMap }), []);
 
   // 监听浏览器前进、后退（popstate）
   useEffect(() => {

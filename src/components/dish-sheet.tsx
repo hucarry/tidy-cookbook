@@ -10,9 +10,12 @@ import { getDish } from "@/data/dishes";
 import { catTheme, NON_MEAL, spicyLabel } from "@/lib/theme";
 import { useCart } from "@/lib/store";
 import { useDishRatings } from "@/lib/dish-rating-store";
+import { ui } from "@/lib/ui";
 import { useDishSheet } from "@/lib/ui-store";
-import { haptic } from "@/lib/utils";
+import { cn, haptic } from "@/lib/utils";
 import { useGuard } from "@/lib/use-guard";
+import { CookingLogGallery } from "./cooking-log-gallery";
+import { CookingLogSheet } from "./cooking-log-sheet";
 import { openCustomOrder } from "./custom-option-drawer";
 import { customLabel } from "./dish-action";
 import { DishThumb } from "./dish-thumb";
@@ -147,6 +150,8 @@ export function DishSheet() {
                   )}
                 </div>
 
+                <DishLogs key={dish.id} dishId={dish.id} />
+
                 {noCooking ? (
                   <p
                     className={`mt-6 rounded-card border px-4 py-3.5 text-center text-[13.5px] leading-relaxed text-ink ${t.bg} ${t.border}`}
@@ -258,6 +263,35 @@ export function DishSheet() {
         </Drawer.Content>
       </Drawer.Portal>
     </Drawer.Root>
+  );
+}
+
+function DishLogs({ dishId }: { dishId: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const add = () => setEditing(true);
+  return (
+    <div className="mt-4 space-y-3">
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((open) => !open)}
+          className="flex h-8 flex-1 items-center gap-2 font-display text-[15px] tracking-wider text-ink"
+        >
+          <metaIcon.album size={17} />
+          做菜记录
+          <metaIcon.expand size={13} className={cn("transition-transform", expanded && "rotate-180")} />
+        </button>
+        {!expanded && (
+          <button type="button" className={cn(ui.chip, ui.chipSoft)} onClick={add}>
+            <metaIcon.camera size={15} />记一菜
+          </button>
+        )}
+      </div>
+      {expanded && <CookingLogGallery dishId={dishId} onAdd={add} />}
+      <CookingLogSheet open={editing} onClose={() => setEditing(false)} dishId={dishId} />
+    </div>
   );
 }
 

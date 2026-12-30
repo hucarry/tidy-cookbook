@@ -72,13 +72,15 @@ function EntryCard({ onOpen, className, children }: {
   );
 }
 
-/** 可以直接嵌在历史页，也可以只展示一道菜或一笔订单的记录。切换厨房时不保留打开的详情。 */
-export function CookingLogGallery(filter: LogFilter = {}) {
+type GalleryProps = LogFilter & { onAdd?: () => void };
+
+/** 有快捷入口时和宿主共用一个表单。切换厨房时不保留打开的详情。 */
+export function CookingLogGallery(props: GalleryProps = {}) {
   const me = useAuth((s) => s.me);
-  return <Gallery key={JSON.stringify([me?.kitchenId, me?.id, logKey(filter)])} {...filter} />;
+  return <Gallery key={JSON.stringify([me?.kitchenId, me?.id, logKey(props)])} {...props} />;
 }
 
-function Gallery({ dishId, mealId }: LogFilter) {
+function Gallery({ dishId, mealId, onAdd }: GalleryProps) {
   const [view, setView] = useState<View>("logs");
   const [editing, setEditing] = useState(false);
   const [selected, setSelected] = useState<Entry | null>(null);
@@ -131,7 +133,7 @@ function Gallery({ dishId, mealId }: LogFilter) {
             </button>
           ))}
         </div>
-        <button type="button" className={cn(ui.chip, ui.chipOn)} onClick={() => setEditing(true)}>
+        <button type="button" className={cn(ui.chip, ui.chipOn)} onClick={onAdd ?? (() => setEditing(true))}>
           <Camera size={16} />记一菜
         </button>
       </div>
@@ -205,7 +207,7 @@ function Gallery({ dishId, mealId }: LogFilter) {
       ))}
 
       {view === "covers" && shared.map((cover) => <CoverRow key={cover.dishId} cover={cover} />)}
-      <CookingLogSheet open={editing} onClose={() => setEditing(false)} dishId={dishId} mealId={mealId} />
+      {!onAdd && <CookingLogSheet open={editing} onClose={() => setEditing(false)} dishId={dishId} mealId={mealId} />}
       {selected && <EntrySheet entry={selected} onClose={() => setSelected(null)} />}
     </section>
   );
