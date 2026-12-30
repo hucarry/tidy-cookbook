@@ -34,6 +34,18 @@ import { isMealOver, mealDayOf, mealTitle, type Slot } from "@/lib/meal-time";
 import { useMinuteClock } from "@/lib/use-meals";
 import { canDelete, useAuth } from "@/lib/auth-store";
 
+function CustomSummary({ dishId }: { dishId: string }) {
+  const choice = useCustomStore((s) => s.choices[dishId]);
+  const summary = formatCustomSummary(dishId, choice ?? CUSTOM_CONFIGS[dishId].defaultValues);
+  if (summary.length === 0) return null;
+
+  return (
+    <p className="mt-0.5 line-clamp-1 text-[10.5px] leading-tight text-accent">
+      {summary.join(" · ")}
+    </p>
+  );
+}
+
 export function CartView() {
   const items = useCart((s) => s.items);
   const today = useCart((s) => s.today);
@@ -42,7 +54,6 @@ export function CartView() {
   const clear = useCart((s) => s.clear);
   const openSheet = useDishSheet((s) => s.open);
   const openCustom = useCustomModal((s) => s.open);
-  const getChoice = useCustomStore((s) => s.getChoice);
   const confirm = useConfirm((s) => s.confirm);
   const isOwner = useAuth((s) => canDelete(s.me));
 
@@ -271,9 +282,6 @@ export function CartView() {
               {g.rows.map(({ item, dish }) => {
                 const on = picked.includes(dish.id);
                 const isCustom = !!CUSTOM_CONFIGS[dish.id];
-                const customSummary = isCustom
-                  ? formatCustomSummary(dish.id, getChoice(dish.id))
-                  : [];
 
                 return (
                   <SwipeRow
@@ -339,11 +347,7 @@ export function CartView() {
                             </span>
                           )}
                         </div>
-                        {customSummary.length > 0 && (
-                          <p className="mt-0.5 line-clamp-1 text-[10.5px] leading-tight text-accent">
-                            {customSummary.join(" · ")}
-                          </p>
-                        )}
+                        {isCustom && <CustomSummary dishId={dish.id} />}
                         {item.addedBy && (
                           <p className="mt-0.5 flex items-center gap-1 text-[10.5px] text-ink-3">
                             <Avatar name={formatPersonName(item.addedBy)} />
