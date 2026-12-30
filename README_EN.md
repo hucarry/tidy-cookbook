@@ -214,11 +214,17 @@ pnpm exec wrangler login
    ```
    Copy the generated `database_id` into your `wrangler.jsonc`.
 
-2. Apply database schemas and incremental migrations:
+2. Initialize a new database from the current baseline:
    ```bash
    pnpm exec wrangler d1 execute tidy-cookbook --remote --file=./schema.sql
+   ```
+   `schema.sql` contains the complete schema for the current version. Run this command only for a new database. Do not run `wrangler d1 migrations apply` afterwards, because the historical migrations would try to add columns that are already present.
+
+   For an existing database, do not execute `schema.sql`. Apply only the pending incremental migrations:
+   ```bash
    pnpm exec wrangler d1 migrations apply tidy-cookbook --remote
    ```
+   This command is for upgrading an existing database and applies each migration only once. A database already initialized from the current `schema.sql` is already at the latest baseline, so deploy it directly without replaying the historical migrations.
 
 3. Create the initial administrator account (Owner role):
    ```bash

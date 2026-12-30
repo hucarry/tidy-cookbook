@@ -215,11 +215,17 @@ pnpm exec wrangler login
    ```
    记录命令输出的 `database_id`，将其填入 `wrangler.jsonc` 对应字段。
 
-2. 执行数据表初始化迁移：
+2. 新建库初始化当前基线：
    ```bash
    pnpm exec wrangler d1 execute tidy-cookbook --remote --file=./schema.sql
+   ```
+   `schema.sql` 已包含当前版本的完整表结构。新建库只执行这一条命令，不要再执行 `wrangler d1 migrations apply`，否则会把历史迁移重复应用到已经建好的列上。
+
+   已有库升级时不要执行 `schema.sql`。对仍处于历史表结构的库单独执行增量迁移：
+   ```bash
    pnpm exec wrangler d1 migrations apply tidy-cookbook --remote
    ```
+   这条命令只用于已有库升级，且每个库只需执行尚未记录的迁移。已经按当前 `schema.sql` 初始化过的库视为最新基线，直接部署即可，不要再跑历史迁移。
 
 3. 生成初始管理员账号（owner 权限）：
    ```bash
