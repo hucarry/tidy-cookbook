@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Drawer } from "vaul";
 import { CaretDown } from "@phosphor-icons/react";
 import { toast } from "sonner";
@@ -10,6 +10,7 @@ import { DishThumb } from "./dish-thumb";
 import {
   dayLabel,
   defaultPick,
+  isMealOver,
   mealKey,
   shortDate,
   slotName,
@@ -19,6 +20,7 @@ import { newReqId, placeOrder } from "@/lib/meal-actions";
 import { useCart } from "@/lib/store";
 import { useAuth } from "@/lib/auth-store";
 import { useSyncStatus } from "@/lib/sync";
+import { useMinuteClock } from "@/lib/use-meals";
 import { ui } from "@/lib/ui";
 import { haptic } from "@/lib/utils";
 import { useGuard } from "@/lib/use-guard";
@@ -42,6 +44,7 @@ export function OrderConfirmSheet({
   const isOwner = useAuth((s) => s.me?.role === "owner");
   const meals = useCart((s) => s.meals);
   const syncStatus = useSyncStatus();
+  const now = useMinuteClock();
 
   // 快照：只取本次选中的菜品和份数，不受外界修改影响
   const [snapshot] = useState(() => {
@@ -56,15 +59,14 @@ export function OrderConfirmSheet({
       }));
   });
 
-  // reqId 每次面板打开生成一次，失败重试复用同一个
-  const [reqId] = useState(() => newReqId());
+  // 菜品快照在本次打开期间固定。不同日期或餐次分配不同编号，切回原餐重试仍可去重。
+  const requestIds = useRef(new Map<string, string>());
 
   // 已有订单的 'YYYY-MM-DD:slot' → 菜数
   const taken = new Map(meals.map((m) => [mealKey(m.mealDate, m.slot), m.items.length]));
 
-  // 默认选中：defaultPick(Date.now(), today, taken)
   const [pick, setPick] = useState<MealPick>(() =>
-    defaultPick(Date.now(), today, new Set(taken.keys())),
+    defaultPick(now, today, new Set(taken.keys())),
   );
 
   const [loading, setLoading] = useState(false);
@@ -81,6 +83,7 @@ export function OrderConfirmSheet({
   const pickText = `${dayLabel(pick.date, today) ?? shortDate(pick.date, today)}${slotName(pick.slot)}`;
 
   const isOnline = syncStatus === "online";
+  const past = !isOwner && isMealOver(pick.date, pick.slot, now, today);
 
   const close = () => {
     if (loading) return;
@@ -88,10 +91,13 @@ export function OrderConfirmSheet({
   };
 
   const handleConfirm = useGuard(async () => {
-    if (loading || !isOnline || totalLines === 0) return;
+    if (loading || !isOnline || past || totalLines === 0) return;
 
     setLoading(true);
     try {
+      const key = mealKey(pick.date, pick.slot);
+      const reqId = requestIds.current.get(key) ?? newReqId();
+      requestIds.current.set(key, reqId);
       const items = snapshot.map(({ dishId, qty }) => ({ dishId, qty }));
       const ack = await placeOrder({
         reqId,
@@ -236,11 +242,11 @@ export function OrderConfirmSheet({
           >
             <button
               type="button"
-              disabled={!isOnline || loading || totalLines === 0}
+              disabled={!isOnline || loading || past || totalLines === 0}
               onClick={handleConfirm}
               className={ui.primary}
             >
-              {!isOnline ? "离线中" : loading ? "正在下单…" : `下单 · ${pickText}`}
+              {!isOnline ? "离线中" : loading ? "正在下单…" : past ? "已过饭点，请选择其他餐次" : `下单 · ${pickText}`}
             </button>
           </div>
         </Drawer.Content>

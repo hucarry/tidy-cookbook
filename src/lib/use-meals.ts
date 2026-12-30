@@ -6,7 +6,7 @@ import type { Meal } from "./protocol";
 import { useCart } from "./store";
 
 /** 每分钟刷新一次的当前时间，用来让「过了饭点」的订单按时挪走 */
-function useMinuteClock(): number {
+export function useMinuteClock(): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now()), 60_000);

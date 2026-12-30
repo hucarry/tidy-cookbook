@@ -21,6 +21,7 @@ import { normalizeName } from "./auth";
 import { assembleMeals, ITEM_COLS, MEAL_COLS, type ItemRow, type MealRow as DbMealRow } from "./meals";
 import {
   isMealDate,
+  isMealOver,
   isSlot,
   mealDayOf,
   mealTitle,
@@ -96,6 +97,8 @@ type StoredItem = { dishId: string; qty: number; addedById: string | null };
 export class KitchenDO implements DurableObject {
   private kitchenId = "main";
   private snap: Snapshot | null = null;
+  /** 写入已提交但刷新失败时，下一份快照也要补给其他设备。 */
+  private broadcastPending = false;
   /** 消息串行队列 */
   private chain: Promise<unknown> = Promise.resolve();
 
@@ -250,6 +253,11 @@ export class KitchenDO implements DurableObject {
     }
   }
 
+  private sendSnapshot(ws: WebSocket, snap: Snapshot) {
+    if (this.broadcastPending) this.broadcast();
+    else this.send(ws, { type: "snapshot", ...snap });
+  }
+
   private async handle(ws: WebSocket, op: Record<string, unknown>) {
     const who = (ws.deserializeAttachment() ?? {}) as Attachment;
     // 休眠唤醒后 fetch 没跑过，kitchenId 从 socket 上读回
@@ -258,7 +266,7 @@ export class KitchenDO implements DurableObject {
     const type = op.type as string;
 
     if (type === "pull") {
-      this.send(ws, { type: "snapshot", ...snap });
+      this.sendSnapshot(ws, snap);
       return;
     }
 
@@ -283,7 +291,7 @@ export class KitchenDO implements DurableObject {
     if (isCart) {
       // guest 不能清空点菜单，也不能批量删
       if ((type === "clear" || type === "removeMany") && who.role !== "owner") {
-        this.send(ws, { type: "denied", reason: "只有 rui 和 hui 能清空点菜单" });
+        this.send(ws, { type: "denied", reason: "只有主人能批量删除或清空点菜单" });
         return;
       }
       let changed: boolean;
@@ -389,6 +397,8 @@ export class KitchenDO implements DurableObject {
         .bind(reqId, this.kitchenId)
         .first<{ mealId: string | null }>();
       if (seen) {
+        // 上次写入可能已提交但快照刷新失败。先补发 load() 取到的最新状态，再确认请求。
+        this.sendSnapshot(ws, snap);
         ack({ ok: true, ...(seen.mealId ? { mealId: seen.mealId } : {}) });
         return;
       }
@@ -413,12 +423,15 @@ export class KitchenDO implements DurableObject {
 
     if (r.ok) {
       try {
-        await this.reload(snap.today);
+        await this.reload();
         this.broadcast();
       } catch (e) {
-        // 写入已成功，只是快照没刷出去：丢掉内存，下次消息会重读
+        // op_seen 已与写入一起提交。不带 code 表示可用原 reqId 重试，买菜队列不能撤销。
         console.error("reload failed", e);
         this.snap = null;
+        this.broadcastPending = true;
+        ack({ ok: false, reason: "已写入，暂未同步，请重试刷新" });
+        return;
       }
     }
     ack(r);
@@ -431,6 +444,14 @@ export class KitchenDO implements DurableObject {
       mealId,
       now,
     );
+  }
+
+  /** 用一个绑定参数传食材集合，避免大订单超出 SQL 参数数量上限。和订单一起提交。 */
+  private filterBought(mealId: string, mode: "keep" | "remove", names: Set<string>) {
+    const predicate = mode === "keep" ? "NOT IN" : "IN";
+    return this.env.DB.prepare(
+      `DELETE FROM shopping_done WHERE meal_id = ? AND name ${predicate} (SELECT value FROM json_each(?))`,
+    ).bind(mealId, JSON.stringify([...names]));
   }
 
   /** dish_stat 增减（delta 可负，不低于 0） */
@@ -479,8 +500,8 @@ export class KitchenDO implements DurableObject {
     if (!isSlot(op.slot)) return { ok: false, code: "invalid", reason: "用餐时间不正确" };
     if (!isMealDate(op.date))
       return { ok: false, code: "invalid", reason: "用餐日期不正确" };
-    if (op.date < snap.today && who.role !== "owner")
-      return { ok: false, code: "forbidden", reason: "已过去的日期只有 rui 和 hui 能补录" };
+    if (who.role !== "owner" && isMealOver(op.date, op.slot, Date.now(), snap.today))
+      return { ok: false, code: "forbidden", reason: "已过饭点，只有主人能补录" };
 
     const K = this.kitchenId;
     const db = this.env.DB;
@@ -515,6 +536,7 @@ export class KitchenDO implements DurableObject {
     if (targetId) {
       // 合并：份数相加，已有的菜保留原来的 added_by
       stmts.push(db.prepare(`UPDATE meal SET rev = rev + 1, updated_at = ? WHERE id = ?`).bind(now, mealId));
+      stmts.push(this.filterBought(mealId, "remove", ingredientsOf(items.map((i) => i.dishId))));
     } else {
       stmts.push(
         db
@@ -561,8 +583,9 @@ export class KitchenDO implements DurableObject {
     if (!orig) return { ok: false, code: "not_found", reason: "订单不存在" };
     const today = snap.today;
     const owner = who.role === "owner";
-    const origPast = orig.row.mealDate < today;
-    if (origPast && !owner) return { ok: false, code: "forbidden", reason: "以前的订单只有 rui 和 hui 能改" };
+    const now = Date.now();
+    const origPast = isMealOver(orig.row.mealDate, orig.row.slot, now, today);
+    if (origPast && !owner) return { ok: false, code: "forbidden", reason: "已过饭点，只有主人能修改订单" };
     if (orig.row.rev !== op.rev) return { ok: false, code: "conflict", reason: "订单已被修改，已刷新" };
 
     const items = normItems(op.items);
@@ -573,11 +596,11 @@ export class KitchenDO implements DurableObject {
     if (!isSlot(op.slot)) return { ok: false, code: "invalid", reason: "用餐时间不正确" };
     if (!isMealDate(op.date))
       return { ok: false, code: "invalid", reason: "用餐日期不正确" };
-    if (op.date < today && !owner)
-      return { ok: false, code: "forbidden", reason: "已过去的日期只有 rui 和 hui 能改" };
+    const targetPast = isMealOver(op.date, op.slot, now, today);
+    if (targetPast && !owner)
+      return { ok: false, code: "forbidden", reason: "已过饭点，只有主人能修改订单" };
 
     const db = this.env.DB;
-    const now = Date.now();
     const userId = who.userId;
     const origAdder = new Map(orig.items.map((i) => [i.dishId, i.addedById]));
     const oldQty = new Map(orig.items.map((i) => [i.dishId, i.qty]));
@@ -590,19 +613,23 @@ export class KitchenDO implements DurableObject {
     const stmts: D1PreparedStatement[] = [];
     let finalId = orig.row.id;
 
-    // 该订单上现有的勾选，用来清掉「不再需要的食材」
-    const marks = async (mealId: string) =>
-      ((await db
-        .prepare(`SELECT name FROM shopping_done WHERE meal_id = ?`)
-        .bind(mealId)
-        .all<{ name: string }>()).results ?? []).map((r) => r.name);
+    // 勾选没有数量信息。只保留仍需且没有新增用量的食材，减量不必重新购买。
+    const required = ingredientsOf(newQty.keys());
+    const keep = new Set(required);
+    for (const { dishId, qty } of items) {
+      if (qty <= (oldQty.get(dishId) ?? 0)) continue;
+      for (const name of DISH_INGREDIENTS.get(dishId) ?? []) keep.delete(name);
+    }
 
     if (targetId) {
-      // 合并进目标单，原单删除，勾选改挂到目标单
+      // 迁单时双方共用的食材需求增加，两边的旧勾选都不能直接沿用。
       finalId = targetId;
       const target = await this.readMeal(targetId);
-      const finalDishes = new Set([...(target?.items ?? []).map((i) => i.dishId), ...newQty.keys()]);
-      const valid = ingredientsOf(finalDishes);
+      const targetNames = ingredientsOf((target?.items ?? []).map((i) => i.dishId));
+      for (const name of required) {
+        if (targetNames.delete(name)) keep.delete(name);
+      }
+      stmts.push(this.filterBought(targetId, "keep", targetNames));
       for (const it of items) {
         stmts.push(
           db
@@ -626,13 +653,8 @@ export class KitchenDO implements DurableObject {
         db.prepare(`DELETE FROM meal_item WHERE meal_id = ?`).bind(orig.row.id),
         db.prepare(`DELETE FROM meal WHERE id = ?`).bind(orig.row.id),
       );
-      const names = new Set([...(await marks(orig.row.id)), ...(await marks(targetId))]);
-      for (const n of names)
-        if (!valid.has(n))
-          stmts.push(db.prepare(`DELETE FROM shopping_done WHERE meal_id = ? AND name = ?`).bind(targetId, n));
     } else {
       // 整单覆盖：已存在的菜保留 added_by，新菜记当前用户
-      const valid = ingredientsOf(newQty.keys());
       stmts.push(db.prepare(`DELETE FROM meal_item WHERE meal_id = ?`).bind(orig.row.id));
       for (const it of items)
         stmts.push(
@@ -645,10 +667,10 @@ export class KitchenDO implements DurableObject {
           .prepare(`UPDATE meal SET meal_date = ?, slot = ?, rev = rev + 1, updated_at = ? WHERE id = ?`)
           .bind(op.date, op.slot, now, orig.row.id),
       );
-      for (const n of await marks(orig.row.id))
-        if (!valid.has(n))
-          stmts.push(db.prepare(`DELETE FROM shopping_done WHERE meal_id = ? AND name = ?`).bind(orig.row.id, n));
     }
+
+    // 在迁移勾选到目标单之前先清理原单，避免已移除的食材覆盖目标单的未买状态。
+    stmts.unshift(this.filterBought(orig.row.id, "keep", keep));
 
     // 点过 X 次：按新旧份数差值调整（合并进目标单时目标单原有的份数早已计过，所以同样只看差值）
     for (const id of new Set([...oldQty.keys(), ...newQty.keys()])) {
@@ -659,7 +681,7 @@ export class KitchenDO implements DurableObject {
     await db.batch(stmts);
 
     // 涉及待吃订单才推送（改已吃订单不推）
-    if (!origPast || op.date >= today)
+    if (orig.row.mealDate >= today || op.date >= today)
       this.notify(who, "改了", op.date, op.slot, today, items);
     return { ok: true, mealId: finalId };
   }
@@ -672,8 +694,8 @@ export class KitchenDO implements DurableObject {
     if (typeof op.mealId !== "string") return { ok: false, code: "invalid", reason: "参数错误" };
     const orig = await this.readMeal(op.mealId);
     if (!orig) return { ok: false, code: "not_found", reason: "订单不存在" };
-    if (orig.row.mealDate < snap.today && who.role !== "owner")
-      return { ok: false, code: "forbidden", reason: "以前的订单只有 rui 和 hui 能删" };
+    if (who.role !== "owner" && isMealOver(orig.row.mealDate, orig.row.slot, Date.now(), snap.today))
+      return { ok: false, code: "forbidden", reason: "已过饭点，只有主人能删除订单" };
     return this.removeMeal(op.reqId, orig, who, snap.today);
   }
 
@@ -789,6 +811,7 @@ export class KitchenDO implements DurableObject {
         /* 连接已断，忽略 */
       }
     }
+    this.broadcastPending = false;
   }
 
   async webSocketClose(ws: WebSocket, code: number) {

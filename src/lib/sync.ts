@@ -155,13 +155,15 @@ export function connect() {
   let heartbeat: ReturnType<typeof setInterval> | null = null;
 
   sock.onopen = () => {
+    if (ws !== sock) return;
     attempt = 0;
-    setStatus("online");
     // 刷新后 localStorage 里可能还留着上条连接的 inflight，先排回 outbox 重放。
     // set/remove/clear 都是幂等的绝对值操作，服务端已处理过时重发也安全。
     useCart.getState().requeueInflight();
     flush();
+    // 先重发上条连接未确认的请求。online 监听器会同步发送离线勾选，不能再重发它们。
     resendPending();
+    setStatus("online");
     // 心跳由 DO 的 setWebSocketAutoResponse("ping","pong") 在平台层应答，
     // 不唤醒 Durable Object，也就不消耗 100k/天 的请求额度
     heartbeat = setInterval(() => {
@@ -170,7 +172,7 @@ export function connect() {
   };
 
   sock.onmessage = (ev) => {
-    if (ev.data === "pong") return;
+    if (ws !== sock || ev.data === "pong") return;
     let msg: ServerMessage;
     try {
       msg = JSON.parse(ev.data);
@@ -185,6 +187,10 @@ export function connect() {
       st.applySnapshot(msg);
     } else if (msg.type === "ack") {
       settle(msg.reqId, { ok: msg.ok, reason: msg.reason, code: msg.code, mealId: msg.mealId });
+      // 未明确拒绝的请求可能已写入，只是服务端刷新失败。拉取快照，不重做写入。
+      if (!msg.ok && !msg.code && sock.readyState === WebSocket.OPEN) {
+        sock.send(JSON.stringify({ type: "pull" }));
+      }
     } else if (msg.type === "denied") {
       st.onDenied?.(msg.reason ?? "没有权限");
       // 服务端拒绝了，拉一次权威状态把乐观更新回滚掉
