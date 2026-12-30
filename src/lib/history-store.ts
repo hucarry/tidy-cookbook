@@ -2,7 +2,6 @@
 
 import { create } from "zustand";
 import { authHeaders } from "./auth-store";
-import { deleteMeal } from "./meal-actions";
 import { addDays } from "./meal-time";
 import type { Meal, MealItem, MealReview } from "./protocol";
 import { useCart } from "./store";
@@ -51,7 +50,8 @@ type HistoryState = {
   setRange: (range: HistoryRange) => void;
   ensureRange: (range: HistoryRange, force?: boolean) => Promise<void>;
   loadMoreForRange: (range: HistoryRange) => Promise<void>;
-  remove: (id: string) => Promise<boolean>;
+  /** 仅在服务端确认删除后移除，保留已加载的其他分页。 */
+  removeFromCache: (id: string) => void;
   /**
    * 点评的本地覆盖表：保存 / 删除后立即生效，也用来放「今天已吃完」那几餐补拉回来的点评
    * （它们来自实时快照，快照里不带点评）。键存在就以它为准，值为 null 表示没有点评
@@ -167,16 +167,10 @@ export const useHistory = create<HistoryState>()((set, get) => {
       }
     },
 
-    remove: async (id) => {
+    removeFromCache: (id) => {
       const drop = (b: RangeData): RangeData => ({ ...b, meals: b.meals.filter((m) => m.id !== id) });
       const c = get().cache;
       set({ cache: { all: drop(c.all), "7d": drop(c["7d"]), "30d": drop(c["30d"]), "90d": drop(c["90d"]) } });
-
-      const ack = await deleteMeal({ mealId: id });
-      if (ack.ok) return true;
-      // 删除失败：期间可能翻过页，不整体回滚旧快照，直接重拉
-      void get().invalidateAll();
-      return false;
     },
 
     updateReview: (mealId: string, review: MealReview | null) => {

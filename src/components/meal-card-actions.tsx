@@ -3,6 +3,7 @@
 import { PencilSimple, Trash } from "@phosphor-icons/react";
 import { toast } from "sonner";
 import { useConfirm } from "@/lib/confirm-store";
+import { deleteMeal } from "@/lib/meal-actions";
 import type { Meal } from "@/lib/protocol";
 import { getSyncStatus, useSyncStatus } from "@/lib/sync";
 import { haptic } from "@/lib/utils";
@@ -10,12 +11,11 @@ import { openMealEdit } from "./meal-edit-sheet";
 
 /**
  * 订单卡片右上角的「编辑 / 删除」两个图标，订单页和备菜页共用。
- * 删除前弹确认；onDelete 由调用方决定怎么删（订单页要顺带更新本地列表）。
+ * MealTicket 用 onDelete 控制入口是否可见。旧回调可能只有 id，实际删除统一使用卡片快照。
  */
 export function MealCardActions({
   meal,
   title,
-  onDelete,
 }: {
   meal: Meal;
   title: string;
@@ -44,23 +44,22 @@ export function MealCardActions({
         aria-label={online ? `删除 ${title}` : `离线中，无法删除 ${title}`}
         disabled={!online}
         title={online ? undefined : "离线中，联网后才能删除"}
-        onClick={() =>
+        onClick={() => {
+          const { id, mealDate, slot, rev } = meal;
           confirm({
             title: `删除\n${title}？`,
             desc: "删除后无法恢复",
             confirmText: "删除",
-            onConfirm: () => {
-              // 弹出确认框后也可能断线，避免历史页先乐观移除订单。
+            onConfirm: async () => {
               if (getSyncStatus() !== "online") {
                 toast("离线中，联网后才能删除");
                 return;
               }
-              void onDelete().then((ok) => {
-                toast(ok ? "订单已删除" : "删除失败，请稍后重试");
-              });
+              const ack = await deleteMeal({ id, mealDate, slot, rev });
+              toast(ack.ok ? "订单已删除" : ack.reason ?? "删除失败，请稍后重试");
             },
-          })
-        }
+          });
+        }}
         className={`${btn} disabled:opacity-40`}
       >
         <Trash size={16} />

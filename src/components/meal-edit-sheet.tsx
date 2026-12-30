@@ -276,14 +276,13 @@ function EditContent({
       return;
     }
     setSaving(true);
-    const ack = await deleteMeal({ mealId: base.id, date: base.date });
+    const ack = await deleteMeal(
+      { id: base.id, mealDate: base.date, slot: base.slot, rev: base.rev },
+      reqId,
+    );
     setSaving(false);
-    if (ack.ok || ack.code === "not_found") {
-      toast(ack.ok ? "订单已删除" : "订单已不存在");
-      close();
-    } else {
-      toast(ack.reason ?? "删除失败，请稍后重试");
-    }
+    toast(ack.ok ? "订单已删除" : ack.reason ?? "删除失败，请稍后重试");
+    if (ack.ok || ack.code === "not_found" || ack.code === "conflict") close();
   };
 
   const askDelete = () => {
