@@ -379,7 +379,7 @@ export function DrawView() {
       <header className="flex items-center justify-between gap-3">
         <h1 className="flex items-center gap-2 font-display text-[22px] tracking-wider text-ink">
           <Image src="/logo-mark.webp" alt="" width={38} height={29} priority />
-          慧厨时光
+          投喂小灶台
         </h1>
         <button
           type="button"

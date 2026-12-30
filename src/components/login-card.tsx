@@ -51,7 +51,7 @@ export function LoginCard() {
       <div className="w-full max-w-[320px]">
         <h1 className="flex items-center gap-2 font-display text-[26px] tracking-wide text-ink">
           <Image src="/logo-mark.webp" alt="" width={42} height={32} priority />
-          慧厨时光
+          投喂小灶台
         </h1>
         {mode === "login" && (
           <p className="mt-2 text-[11.5px] leading-relaxed text-ink-3">登录后点菜单会在所有设备同步</p>
