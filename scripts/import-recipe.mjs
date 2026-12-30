@@ -12,23 +12,21 @@
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
-import { execSync, execFile } from "node:child_process";
+import { execFileSync, execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 
 const execFileAsync = promisify(execFile);
 
-const RAW_FILE = path.resolve(process.cwd(), "src/data/raw.ts");
-const PROMPTS_FILE = path.resolve(process.cwd(), "scripts/dish_prompts.json");
+// 以脚本所在位置定位仓库，避免从别的工作目录调用时写到错误路径。
+const ROOT = fileURLToPath(new URL("../", import.meta.url));
+const RAW_FILE = path.join(ROOT, "src", "data", "raw.ts");
+const PROMPTS_FILE = path.join(ROOT, "scripts", "dish_prompts.json");
 
 // API 配置，优先使用 APIMART，兼容 OPENAI 和 DEEPSEEK
 const API_KEY = process.env.APIMART_API_KEY || process.env.OPENAI_API_KEY || process.env.DEEPSEEK_API_KEY;
 const API_BASE = process.env.OPENAI_BASE_URL || (process.env.APIMART_API_KEY ? "https://api.apimart.ai/v1" : "https://api.openai.com/v1");
 const MODEL_NAME = process.env.RECIPE_MODEL || "gpt-4o-mini";
-
-if (!API_KEY) {
-  console.error("❌ 错误: 未检测到 API_KEY。请设置 APIMART_API_KEY 或 OPENAI_API_KEY 环境变量。");
-  process.exit(1);
-}
 
 // 帮助信息
 function printHelp() {
@@ -42,13 +40,33 @@ function printHelp() {
 `);
 }
 
-// 获取剪贴板内容 (macOS pbpaste)
+// 获取剪贴板内容。优先使用系统原生命令，不通过 shell 拼接用户输入。
 function getClipboardText() {
-  try {
-    return execSync("pbpaste", { encoding: "utf-8" }).trim();
-  } catch {
-    return "";
+  const candidates = process.platform === "win32"
+    ? [
+        ["pwsh", ["-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); Get-Clipboard -Raw"]],
+        ["powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); Get-Clipboard -Raw"]],
+      ]
+    : process.platform === "darwin"
+      ? [["pbpaste", []]]
+      : [
+          ["wl-paste", ["--no-newline"]],
+          ["xclip", ["-selection", "clipboard", "-o"]],
+          ["xsel", ["--clipboard", "--output"]],
+        ];
+
+  for (const [command, args] of candidates) {
+    try {
+      return execFileSync(command, args, {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+      }).trim();
+    } catch {
+      // 当前系统没有该工具或剪贴板不可用，继续尝试下一个。
+    }
   }
+  return "";
 }
 
 // 提取文本中的 URL
@@ -59,8 +77,19 @@ function extractUrl(text) {
 
 // 静默后台无头 Chrome 抓取 (100% 后台运行，无窗口、不抢焦点、不移动鼠标)
 async function fetchWithHeadlessChrome(url) {
-  const chromePath = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-  if (!fs.existsSync(chromePath)) return null;
+  const chromeCandidates = [
+    process.env.CHROME_PATH,
+    process.platform === "darwin" && "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    process.platform === "win32" && process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Google", "Chrome", "Application", "chrome.exe"),
+    process.platform === "win32" && process.env.PROGRAMFILES && path.join(process.env.PROGRAMFILES, "Google", "Chrome", "Application", "chrome.exe"),
+    process.platform === "win32" && process.env["PROGRAMFILES(X86)"] && path.join(process.env["PROGRAMFILES(X86)"], "Google", "Chrome", "Application", "chrome.exe"),
+    process.platform === "win32" && process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Microsoft", "Edge", "Application", "msedge.exe"),
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+  ].filter(Boolean);
+  const chromePath = chromeCandidates.find((candidate) => fs.existsSync(candidate));
+  if (!chromePath) return null;
 
   try {
     const { stdout } = await execFileAsync(chromePath, [
@@ -222,6 +251,9 @@ async function parseDouyin(rawInput, url) {
 
 // 调用大模型进行结构化转换
 async function transformWithLLM(content) {
+  if (!API_KEY) {
+    throw new Error("未检测到 API_KEY。请设置 APIMART_API_KEY 或 OPENAI_API_KEY 环境变量。");
+  }
   console.log("🤖 正在标准化为菜谱规范与个人习惯...");
 
   const prompt = `你是一个资深大厨与菜谱标准化助手。请将外部菜谱内容转换为指定格式的结构化 JSON。
@@ -455,11 +487,15 @@ async function main() {
       console.log(`\n✅ 成功添加新菜品 #${nextId} 到 src/data/raw.ts`);
 
       console.log("🔄 正在更新拼音生成文件...");
-      execSync("node scripts/build-pinyin.mjs", { stdio: "inherit" });
+      execFileSync(process.execPath, [path.join(ROOT, "scripts", "build-pinyin.mjs")], {
+        stdio: "inherit",
+        windowsHide: true,
+      });
 
       console.log("\n🎉 完成！下一步建议：");
-      console.log(`1. 生成配图: python3 scripts/gen-dish-images.py --ids ${nextId}`);
-      console.log("2. 压图与刷新清单: ./scripts/optimize-images.sh && node scripts/build-image-manifest.mjs");
+      const python = process.platform === "win32" ? "python" : "python3";
+      console.log(`1. 生成配图: ${python} scripts/gen-dish-images.py --ids ${nextId}`);
+      console.log("2. 压图与刷新清单: node scripts/optimize-images.mjs && node scripts/build-image-manifest.mjs");
     } else {
       console.log("❌ 已取消，未对项目作任何修改。");
     }

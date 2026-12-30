@@ -3,8 +3,8 @@
  * 生成账号的 INSERT 语句（PBKDF2-SHA256 / 10 万轮，和 worker/auth.ts 一致）。
  *
  *   node scripts/seed-users.mjs alice:你的密码:owner bob:另一个密码:guest \
- *     > /tmp/seed.sql
- *   pnpm exec wrangler d1 execute tidy-cookbook --remote --file=/tmp/seed.sql
+ *     > seed.sql
+ *   pnpm exec wrangler d1 execute tidy-cookbook --remote --file=seed.sql
  *
  * 密码只在本地参与计算，落库的是 hash + 每人独立的随机 salt。
  * 生成的 .sql 里含明文密码的哈希，用完删掉，别提交。
