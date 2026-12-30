@@ -272,6 +272,7 @@ All dishes are maintained in a compact format inside `src/data/raw.ts`:
   ./scripts/optimize-images.sh
   node scripts/build-image-manifest.mjs
   ```
+  The manifest script keeps the 800px WebP for dish details and generates 224px list thumbnails and 512px draw cards. Each URL is versioned by file content. Commit the images under `public/images/dishes/` with `src/data/images.generated.json` after replacing a photo.
 
 ---
 

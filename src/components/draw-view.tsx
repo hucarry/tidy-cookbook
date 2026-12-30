@@ -9,7 +9,7 @@ import { toast } from "sonner";
 import { categories, dishes } from "@/data/dishes";
 import type { CategoryId, Dish } from "@/data/types";
 import { catTheme, NON_MEAL, spicyLabel } from "@/lib/theme";
-import { hasImage, preloadImage } from "@/lib/images";
+import { preloadImage } from "@/lib/images";
 import { useCart } from "@/lib/store";
 import { useDishRatings } from "@/lib/dish-rating-store";
 import { useGuard } from "@/lib/use-guard";
@@ -59,7 +59,7 @@ function DishFace({ dish, priority }: { dish: Dish; priority: boolean }) {
           className="size-full"
           sizes="(max-width:520px) 100vw, 520px"
           priority={priority}
-          variant="lg"
+          variant="card"
         />
       </div>
       <div className="shrink-0 p-4">
@@ -263,7 +263,7 @@ export function DrawView() {
       const from = candidates.length > 0 ? candidates : p;
       const next = from[Math.floor(Math.random() * from.length)];
       historyRef.current.push(next.id);
-      if (hasImage(next.id)) void preloadImage(next.image);
+      if (next.images) void preloadImage(next.images.card);
       return next;
     },
     [pool],
@@ -272,7 +272,7 @@ export function DrawView() {
   const [cards, setCards] = useState<CardItem[]>(() => {
     const picked = pickRandomDishes(MEAL_DISHES, 3);
     for (const d of picked) {
-      if (hasImage(d.id)) void preloadImage(d.image);
+      if (d.images) void preloadImage(d.images.card);
     }
     return picked.map((d, i) => ({ id: `init-${d.id}-${i + 1}`, seq: i, dish: d }));
   });
@@ -327,7 +327,7 @@ export function DrawView() {
 
     const picked = pickRandomDishes(newPool, 3);
     for (const d of picked) {
-      if (hasImage(d.id)) void preloadImage(d.image);
+      if (d.images) void preloadImage(d.images.card);
     }
 
     setCards(

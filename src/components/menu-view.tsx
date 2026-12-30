@@ -14,7 +14,6 @@ import { catTheme } from "@/lib/theme";
 import { cn, haptic } from "@/lib/utils";
 import {
   cancelIdlePreload,
-  hasImage,
   preloadPriorityImages,
   scheduleIdlePreload,
 } from "@/lib/images";
@@ -145,7 +144,7 @@ export function MenuView() {
       const sec = sections.find((s) => s.key === key);
       if (sec) {
         preloadPriorityImages(
-          sec.dishes.filter((d) => hasImage(d.id)).map((d) => d.image),
+          sec.dishes.flatMap((d) => d.images?.thumb ?? []),
           6,
         );
       }
@@ -170,7 +169,7 @@ export function MenuView() {
     const next = sections[i + 1];
     if (i < 0 || !next) return;
     scheduleIdlePreload(
-      next.dishes.filter((d) => hasImage(d.id)).map((d) => d.image),
+      next.dishes.flatMap((d) => d.images?.thumb ?? []),
       2,
     );
     return cancelIdlePreload;

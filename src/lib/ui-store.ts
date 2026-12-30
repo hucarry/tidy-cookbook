@@ -2,7 +2,7 @@
 
 import { create } from "zustand";
 import { getDish } from "@/data/dishes";
-import { hasImage, preloadImage } from "./images";
+import { preloadImage } from "./images";
 
 type SheetState = {
   dishId: string | null;
@@ -16,10 +16,8 @@ export const useDishSheet = create<SheetState>((set) => ({
   dishId: null,
   focus: null,
   open: (dishId, opts) => {
-    const d = getDish(dishId);
-    if (d && hasImage(d.id)) {
-      void preloadImage(d.image);
-    }
+    const src = getDish(dishId)?.images?.detail;
+    if (src) void preloadImage(src);
     set({ dishId, focus: opts?.focus ?? null });
   },
   close: () => set({ dishId: null, focus: null }),

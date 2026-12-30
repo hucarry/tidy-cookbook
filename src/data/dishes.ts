@@ -1,8 +1,11 @@
 import { CATEGORIES, RAW, SUB_TO_CATEGORY, type Raw } from "./raw";
+import IMAGES from "./images.generated.json";
 import PINYIN from "./pinyin.generated.json";
 import LEGACY_IDS from "./legacy-ids.json";
 import { parseIngredients } from "./ingredients";
 import type { Category, CategoryId, Dish, SubId } from "./types";
+
+const images: Record<string, Dish["images"]> = IMAGES;
 
 function build(r: Raw): Dish {
   const [num, name, desc, sub, spicy, tags, ing, steps] = r;
@@ -21,7 +24,7 @@ function build(r: Raw): Dish {
     steps: steps.split("@").map((s) => s.trim()).filter(Boolean),
     pinyin: py.pinyin,
     initials: py.initials,
-    image: `/images/dishes/${id}.webp`,
+    images: images[id],
   };
 }
 

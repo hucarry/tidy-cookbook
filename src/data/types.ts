@@ -38,6 +38,9 @@ export type IngredientGroup = {
   items: { name: string; amount: string }[];
 };
 
+/** 列表、抽菜卡片和详情图分别使用带内容版本的 URL。 */
+export type DishImages = { thumb: string; card: string; detail: string };
+
 export type Dish = {
   id: string;
   name: string;
@@ -52,7 +55,7 @@ export type Dish = {
   pinyin: string;
   /** 首字母，用于搜索 */
   initials: string;
-  image: string;
+  images?: DishImages;
 };
 
 export type Category = {

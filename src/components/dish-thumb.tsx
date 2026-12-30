@@ -2,8 +2,8 @@
 
 import { useState } from "react";
 import Image from "next/image";
-import type { Dish } from "@/data/types";
-import { hasImage, isDecoded, markDecoded } from "@/lib/images";
+import type { Dish, DishImages } from "@/data/types";
+import { isDecoded, markDecoded } from "@/lib/images";
 import { subIcon } from "@/lib/icons";
 import { catTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
@@ -13,34 +13,30 @@ export function DishThumb({
   className,
   sizes = "112px",
   priority,
-  variant = "sm",
+  variant = "thumb",
 }: {
   dish: Dish;
   className?: string;
   sizes?: string;
   priority?: boolean;
-  variant?: "sm" | "lg";
+  variant?: keyof DishImages;
 }) {
   const t = catTheme[dish.category];
   const Icon = subIcon[dish.sub];
-  const alreadyCached = isDecoded(dish.image);
-  // 记录已加载失败的 src，失败时直接回落到分类图标占位，禁止显示破损图片
-  const [errorSrc, setErrorSrc] = useState<string | null>(null);
-  const isError = errorSrc === dish.image;
-  // 记录已加载完的 src；如果全局已解码过且未失败，认定已加载
-  const [loadedSrc, setLoadedSrc] = useState<string | null>(
-    alreadyCached && !isError ? dish.image : null,
-  );
-  const loaded = (loadedSrc === dish.image || alreadyCached) && !isError;
+  const src = dish.images?.[variant];
+  // 加载、解码和失败状态都按实际 URL 区分，缩略图不会影响详情图。
+  const [errorSrc, setErrorSrc] = useState<string>();
+  const [loadedSrc, setLoadedSrc] = useState<string>();
 
-  if (hasImage(dish.id) && !isError) {
+  if (src && errorSrc !== src) {
+    const loaded = loadedSrc === src || isDecoded(src);
     return (
       <div className={cn("relative overflow-hidden bg-paper-2", className)}>
         {/* 未加载完成时的优雅骨架态与微动效 */}
         {!loaded && (
           <div className="absolute inset-0 flex items-center justify-center bg-paper-2">
             <span aria-hidden className="shimmer absolute inset-0" />
-            {variant === "lg" && (
+            {variant !== "thumb" && (
               <div className="relative flex flex-col items-center justify-center gap-2 text-ink-3/40 animate-pulse">
                 <Icon size={32} weight="light" color={t.hex} style={{ opacity: 0.3 }} />
               </div>
@@ -48,16 +44,16 @@ export function DishThumb({
           </div>
         )}
         <Image
-          src={dish.image}
+          src={src}
           alt={dish.name}
           fill
           sizes={sizes}
-          priority={priority}
+          preload={priority}
           onLoad={() => {
-            markDecoded(dish.image);
-            setLoadedSrc(dish.image);
+            markDecoded(src);
+            setLoadedSrc(src);
           }}
-          onError={() => setErrorSrc(dish.image)}
+          onError={() => setErrorSrc(src)}
           className={cn(
             "object-cover transition-opacity duration-300",
             loaded ? "opacity-100" : "opacity-0",
@@ -67,7 +63,7 @@ export function DishThumb({
     );
   }
 
-  if (variant === "sm") {
+  if (variant === "thumb") {
     return (
       <div
         className={cn(
