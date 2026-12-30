@@ -8,7 +8,7 @@
  *     空闲时对象休眠，不产生 duration 费用。
  *
  * 数据分两层：
- *  - 点菜单（cart_item）：随时可改，set / removeMany / clear 走离线队列，重放幂等。
+ *  - 点菜单（cart_item）：随时可改，set / removeMany / clear 走离线队列，按 opId 去重和回执。
  *  - 订单（meal + meal_item）：一个「就餐日期 + 餐别」一张。placeOrder / saveMeal / deleteMeal / buy
  *    必须在线、带 reqId、回 ack；reqId 记进 op_seen，重发不会重复执行。
  *
@@ -27,7 +27,9 @@ import {
   mealTitle,
 } from "../src/lib/meal-time";
 import {
+  applyBoughtChange,
   PROTOCOL_VERSION,
+  type BoughtChange,
   type BoughtMark,
   type CartItem,
   type RequestOp,
@@ -117,6 +119,25 @@ export class KitchenDO implements DurableObject {
     return run;
   }
 
+  /** 同一厨房串行推进。DO 休眠时连接还在，同日唤醒沿用基线，下一条差量仍连续。 */
+  private snapshotSeq(today: string, resume = false): number {
+    const kv = this.state.storage.kv;
+    const previous = kv.get<{ today: string; seq: number }>("snapshotSeq");
+    if (resume && kv.get<boolean>("broadcastPending")) this.broadcastPending = true;
+    if (resume && !this.broadcastPending && previous?.today === today) return previous.seq;
+    if (previous && previous.today !== today) this.broadcastPending = true;
+    const seq = (previous?.seq ?? 0) + 1;
+    kv.put("snapshotSeq", { today, seq });
+    return seq;
+  }
+
+  /** D1 可能已经提交。即使下次消息到来前发生休眠，也须推进序号并补发完整状态。 */
+  private invalidateSnapshot() {
+    this.snap = null;
+    this.broadcastPending = true;
+    this.state.storage.kv.put("broadcastPending", true);
+  }
+
   /**
    * 取当前快照。首次用到时从 D1 装载；之后每次都先看「今天」有没有变（跨过凌晨 4 点），
    * 变了就重新装载 —— 昨天的订单要离开 meals / bought。
@@ -124,11 +145,11 @@ export class KitchenDO implements DurableObject {
   private async load(): Promise<Snapshot> {
     const today = mealDayOf(Date.now());
     if (this.snap && this.snap.today === today) return this.snap;
-    return this.reload(today);
+    return this.reload(today, !this.snap && !this.broadcastPending);
   }
 
   /** 从 D1 整体重读（一次 batch，一个往返） */
-  private async reload(today = mealDayOf(Date.now())): Promise<Snapshot> {
+  private async reload(today = mealDayOf(Date.now()), resume = false): Promise<Snapshot> {
     const K = this.kitchenId;
     const db = this.env.DB;
     const [items, meals, mealItems, bought, stats] = await db.batch([
@@ -177,6 +198,7 @@ export class KitchenDO implements DurableObject {
     for (const r of (stats.results ?? []) as { dishId: string; count: number }[]) statMap[r.dishId] = r.count;
 
     this.snap = {
+      seq: this.snapshotSeq(today, resume),
       today,
       items: (items.results ?? []) as CartItem[],
       meals: mealList,
@@ -221,9 +243,9 @@ export class KitchenDO implements DurableObject {
     server.serializeAttachment(attachment);
     this.state.acceptWebSocket(server);
 
-    // 旧页面也先给一份快照（点菜单部分它还能用），具体的旧操作在 webSocketMessage 里拒绝
-    const snap = await this.enqueue(() => this.load());
-    server.send(JSON.stringify({ type: "snapshot", ...snap }));
+    // v3 的勾选只发差量，旧页面必须先升级，不能继续用快照猜测点菜单回执。
+    if ((attachment.v ?? 0) < PROTOCOL_VERSION) this.tooOld(server, attachment);
+    else await this.enqueue(async () => this.sendSnapshot(server, await this.load()));
 
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -238,11 +260,18 @@ export class KitchenDO implements DurableObject {
     }
     if (!op || typeof op !== "object" || typeof op.type !== "string") return;
 
-    try {
-      await this.enqueue(() => this.handle(ws, op));
-    } catch (e) {
-      console.error("handle failed", op.type, e);
-    }
+    await this.enqueue(async () => {
+      try {
+        await this.handle(ws, op);
+      } catch {
+        // 包括首次唤醒读取失败。无法确定是否写入，下一次 pull 重读权威状态。
+        console.error("sync failed", op.type);
+        this.invalidateSnapshot();
+        if (typeof op.opId === "string") this.send(ws, { type: "reject", opId: op.opId, reason: BUSY });
+        else if (typeof op.reqId === "string") this.send(ws, { type: "ack", reqId: op.reqId, ok: false, reason: BUSY });
+        else ws.close(1011, BUSY);
+      }
+    });
   }
 
   private send(ws: WebSocket, msg: ServerMessage) {
@@ -262,49 +291,33 @@ export class KitchenDO implements DurableObject {
     const who = (ws.deserializeAttachment() ?? {}) as Attachment;
     // 休眠唤醒后 fetch 没跑过，kitchenId 从 socket 上读回
     if (who.kitchen) this.kitchenId = who.kitchen;
-    const snap = await this.load();
     const type = op.type as string;
 
+    if ((who.v ?? 0) < PROTOCOL_VERSION || type === "lock" || type === "unlock") {
+      // 旧版收到 denied 后会主动 pull，避免反复拒绝同一连接。
+      if (type !== "pull" || (who.v ?? 0) >= 2) this.tooOld(ws, who);
+      return;
+    }
     if (type === "pull") {
-      this.sendSnapshot(ws, snap);
+      this.sendSnapshot(ws, await this.load());
       return;
     }
 
     const isRequest = type === "placeOrder" || type === "saveMeal" || type === "deleteMeal" || type === "buy";
     const isCart = type === "set" || type === "removeMany" || type === "clear";
-    const oldClient = (who.v ?? 0) < PROTOCOL_VERSION;
-
-    // 旧页面的 lock / unlock / 不带 reqId 的 buy 等，一律让它刷新；新页面发了不认识的操作直接忽略
     if (!isRequest && !isCart) {
-      if (oldClient || type === "lock" || type === "unlock") this.tooOld(ws, who);
+      if (typeof op.opId === "string") this.send(ws, { type: "reject", opId: op.opId, code: "invalid", reason: "未知操作" });
       return;
     }
-    if (isRequest && oldClient) {
-      this.tooOld(ws, who);
-      return;
-    }
-    if (isRequest && (typeof op.reqId !== "string" || !op.reqId)) {
-      this.send(ws, { type: "denied", reason: "参数错误" });
+    const id = isCart ? op.opId : op.reqId;
+    if (typeof id !== "string" || !id) {
+      this.send(ws, { type: "denied", reason: "缺少操作编号" });
       return;
     }
 
+    const snap = await this.load();
     if (isCart) {
-      // guest 不能清空点菜单，也不能批量删
-      if ((type === "clear" || type === "removeMany") && who.role !== "owner") {
-        this.send(ws, { type: "denied", reason: "只有主人能批量删除或清空点菜单" });
-        return;
-      }
-      let changed: boolean;
-      try {
-        changed = await this.applyCart(op, who, snap);
-      } catch (e) {
-        // 写库失败：丢掉内存快照（下条消息重读），告诉客户端，它会 pull 回权威状态
-        console.error("cart failed", type, e);
-        this.snap = null;
-        this.send(ws, { type: "denied", reason: BUSY });
-        return;
-      }
-      if (changed) this.broadcast();
+      await this.handleCart(ws, id, op, who, snap);
       return;
     }
 
@@ -320,116 +333,125 @@ export class KitchenDO implements DurableObject {
     else this.send(ws, { type: "denied", reason: OLD_VERSION });
   }
 
-  /** 点菜单操作。返回是否有变化（要不要广播） */
-  private async applyCart(op: Record<string, unknown>, who: Attachment, snap: Snapshot): Promise<boolean> {
-    const userId = who.userId;
-    const now = Date.now();
-    const K = this.kitchenId;
+  private seen(id: string) {
+    return this.env.DB.prepare(`SELECT meal_id AS mealId FROM op_seen WHERE op_id = ? AND kitchen_id = ?`)
+      .bind(id, this.kitchenId)
+      .first<{ mealId: string | null }>();
+  }
 
+  /** 回执只发给当前连接。重发时不能再次覆盖其他设备之后做的修改。 */
+  private async handleCart(ws: WebSocket, opId: string, op: Record<string, unknown>, who: Attachment, snap: Snapshot) {
+    const reject = (reason: string, code: "invalid" | "forbidden" = "invalid") =>
+      this.send(ws, { type: "reject", opId, code, reason });
+    const ack = () => this.send(ws, { type: "ack", opId, seq: snap.seq, ok: true });
+    if (op.type !== "set" && who.role !== "owner") {
+      return reject("只有主人能批量删除或清空点菜单", "forbidden");
+    }
+
+    const db = this.env.DB;
+    const K = this.kitchenId;
+    const key = `cart:${K}:${who.userId}:${opId}`;
+    if (await this.seen(key)) {
+      this.sendSnapshot(ws, snap);
+      return ack();
+    }
+
+    const now = Date.now();
+    let write: D1PreparedStatement;
+    let items: CartItem[];
     switch (op.type) {
       case "set": {
-        const dishId = op.dishId;
-        const qty = Math.floor(Number(op.qty));
-        if (typeof dishId !== "string" || !Number.isFinite(qty)) return false;
-        if (qty <= 0) {
-          // 先写库再改内存：写库失败时内存快照不能先变
-          await this.env.DB.prepare(`DELETE FROM cart_item WHERE kitchen_id = ? AND dish_id = ?`)
-            .bind(K, dishId)
-            .run();
-          snap.items = snap.items.filter((i) => i.dishId !== dishId);
+        const { dishId, qty } = op;
+        if (typeof dishId !== "string" || !dishId || typeof qty !== "number" || !Number.isSafeInteger(qty) || qty < 0)
+          return reject("菜品或份数有误");
+        if (qty === 0) {
+          write = db.prepare(`DELETE FROM cart_item WHERE kitchen_id = ? AND dish_id = ?`).bind(K, dishId);
+          items = snap.items.filter((i) => i.dishId !== dishId);
         } else {
-          if (!DISH_NAME.has(dishId)) return false;
+          if (!DISH_NAME.has(dishId)) return reject("菜品不存在");
           const found = snap.items.find((i) => i.dishId === dishId);
           const addedAt = found?.addedAt ?? now;
-          await this.env.DB.prepare(
+          write = db.prepare(
             `INSERT INTO cart_item (kitchen_id, dish_id, qty, added_by, added_at, updated_at)
              VALUES (?,?,?,?,?,?)
              ON CONFLICT(kitchen_id, dish_id) DO UPDATE SET qty = excluded.qty, updated_at = excluded.updated_at`,
-          )
-            .bind(K, dishId, qty, userId, addedAt, now)
-            .run();
-          if (found) found.qty = qty;
-          else
-            snap.items.push({
-              dishId,
-              qty,
-              addedAt,
-              addedById: userId,
-              addedBy: who.name ?? (await this.nameOf(userId)),
-            });
+          ).bind(K, dishId, qty, who.userId, addedAt, now);
+          items = found
+            ? snap.items.map((i) => i === found ? { ...i, qty } : i)
+            : [...snap.items, {
+                dishId, qty, addedAt, addedById: who.userId,
+                addedBy: who.name ?? (await this.nameOf(who.userId)),
+              }];
         }
-        return true;
+        break;
       }
       case "removeMany": {
-        const ids = Array.isArray(op.dishIds) ? op.dishIds.filter((x): x is string => typeof x === "string") : [];
-        if (!ids.length) return false;
-        await this.env.DB.batch(
-          ids.map((id) =>
-            this.env.DB.prepare(`DELETE FROM cart_item WHERE kitchen_id = ? AND dish_id = ?`).bind(K, id),
-          ),
-        );
+        const ids = op.dishIds;
+        if (!Array.isArray(ids) || !ids.length || ids.some((id) => typeof id !== "string" || !id))
+          return reject("请选择要删除的菜品");
         const kill = new Set(ids);
-        snap.items = snap.items.filter((i) => !kill.has(i.dishId));
-        return true;
+        write = db.prepare(
+          `DELETE FROM cart_item WHERE kitchen_id = ? AND dish_id IN (SELECT value FROM json_each(?))`,
+        ).bind(K, JSON.stringify([...kill]));
+        items = snap.items.filter((i) => !kill.has(i.dishId));
+        break;
       }
-      case "clear": {
-        // 只清点菜单；不归档，也不碰订单和买菜勾选
-        await this.env.DB.prepare(`DELETE FROM cart_item WHERE kitchen_id = ?`).bind(K).run();
-        snap.items = [];
-        return true;
-      }
+      case "clear":
+        write = db.prepare(`DELETE FROM cart_item WHERE kitchen_id = ?`).bind(K);
+        items = [];
+        break;
+      default:
+        return reject("未知操作");
     }
-    return false;
+
+    // 数据和幂等记录同批提交，成功后才更新内存并广播。
+    await db.batch([write, this.opSeen(key, null, now)]);
+    snap.items = items;
+    snap.seq = this.snapshotSeq(snap.today);
+    this.broadcast();
+    ack();
   }
 
   // ───────────────────────── 订单类操作 ─────────────────────────
 
-  /** 去重 → 执行 → 刷新快照并广播 → 回 ack */
+  /** 去重 → 执行 → 广播新状态 → 回 ack */
   private async handleRequest(ws: WebSocket, op: RequestOp, who: Attachment, snap: Snapshot) {
     const reqId = op.reqId;
-    const ack = (r: Result) => this.send(ws, { type: "ack", reqId, ...r });
+    const ack = (r: Result) => this.send(ws, {
+      type: "ack", reqId, ...r, ...(op.type === "buy" && r.ok ? { seq: snap.seq } : {}),
+    });
+
+    const seen = await this.seen(reqId);
+    if (seen) {
+      // 重试旧勾选不能重放旧差量。回执携带当前序号，客户端缺状态时会 pull。
+      if (op.type !== "buy" || this.broadcastPending) this.sendSnapshot(ws, snap);
+      ack({ ok: true, ...(seen.mealId ? { mealId: seen.mealId } : {}) });
+      return;
+    }
 
     let r: Result;
-    try {
-      const seen = await this.env.DB.prepare(
-        `SELECT meal_id AS mealId FROM op_seen WHERE op_id = ? AND kitchen_id = ?`,
-      )
-        .bind(reqId, this.kitchenId)
-        .first<{ mealId: string | null }>();
-      if (seen) {
-        // 上次写入可能已提交但快照刷新失败。先补发 load() 取到的最新状态，再确认请求。
-        this.sendSnapshot(ws, snap);
-        ack({ ok: true, ...(seen.mealId ? { mealId: seen.mealId } : {}) });
-        return;
-      }
-      switch (op.type) {
-        case "placeOrder":
-          r = await this.placeOrder(op, who, snap);
-          break;
-        case "saveMeal":
-          r = await this.saveMeal(op, who, snap);
-          break;
-        case "deleteMeal":
-          r = await this.deleteMeal(op, who, snap);
-          break;
-        default:
-          r = await this.buy(op, snap);
-      }
-    } catch (e) {
-      console.error("request failed", op.type, e);
-      ack({ ok: false, reason: BUSY });
-      return;
+    switch (op.type) {
+      case "placeOrder":
+        r = await this.placeOrder(op, who, snap);
+        break;
+      case "saveMeal":
+        r = await this.saveMeal(op, who, snap);
+        break;
+      case "deleteMeal":
+        r = await this.deleteMeal(op, who, snap);
+        break;
+      case "buy":
+        return ack(await this.buy(op, snap));
     }
 
     if (r.ok) {
       try {
         await this.reload();
         this.broadcast();
-      } catch (e) {
+      } catch {
         // op_seen 已与写入一起提交。不带 code 表示可用原 reqId 重试，买菜队列不能撤销。
-        console.error("reload failed", e);
-        this.snap = null;
-        this.broadcastPending = true;
+        console.error("reload failed");
+        this.invalidateSnapshot();
         ack({ ok: false, reason: "已写入，暂未同步，请重试刷新" });
         return;
       }
@@ -723,39 +745,47 @@ export class KitchenDO implements DurableObject {
   }
 
   private async buy(op: Extract<RequestOp, { type: "buy" }>, snap: Snapshot): Promise<Result> {
-    const ids = Array.isArray(op.mealIds) ? [...new Set(op.mealIds.filter((x): x is string => typeof x === "string"))] : [];
-    if (!ids.length || ids.length > 80 || typeof op.name !== "string" || !op.name || typeof op.done !== "boolean")
+    if (!Array.isArray(op.mealIds) || op.mealIds.some((id) => typeof id !== "string" || !id)
+      || typeof op.name !== "string" || !op.name || typeof op.done !== "boolean")
       return { ok: false, code: "invalid", reason: "参数错误" };
+    const ids = [...new Set(op.mealIds)];
+    if (!ids.length || ids.length > 80) return { ok: false, code: "invalid", reason: "参数错误" };
 
+    // 所有改餐操作串行执行并刷新快照。直接用同一厨房的待吃订单校验，省去两次 D1 查询。
+    const meals = new Map(snap.meals.map((m) => [m.id, m]));
+    const using: string[] = [];
+    for (const id of ids) {
+      const meal = meals.get(id);
+      if (!meal) return { ok: false, code: "not_found", reason: "订单已变更，已刷新" };
+      if (meal.items.some((item) => DISH_INGREDIENTS.get(item.dishId)?.includes(op.name))) using.push(id);
+    }
+    if (!using.length) return { ok: false, code: "invalid", reason: "清单中没有该食材，已刷新" };
+
+    // 新增只覆盖实际使用该食材的订单，取消时也清掉指定订单中可能残留的旧勾选。
+    const existing = new Set(snap.bought.filter((mark) => mark.name === op.name).map((mark) => mark.mealId));
+    const mealIds = (op.done ? using : ids).filter((id) => existing.has(id) !== op.done);
     const db = this.env.DB;
-    const marks = ids.map(() => "?").join(",");
-    // 必须全是待吃订单
-    const pending = await db
-      .prepare(`SELECT id FROM meal WHERE kitchen_id = ? AND meal_date >= ? AND id IN (${marks})`)
-      .bind(this.kitchenId, snap.today, ...ids)
-      .all<{ id: string }>();
-    if ((pending.results ?? []).length !== ids.length)
-      return { ok: false, code: "not_found", reason: "订单已变更，已刷新" };
-
-    // 只记真正用到这个食材的订单
-    const rows = await db
-      .prepare(`SELECT meal_id AS mealId, dish_id AS dishId FROM meal_item WHERE meal_id IN (${marks})`)
-      .bind(...ids)
-      .all<{ mealId: string; dishId: string }>();
-    const using = new Set<string>();
-    for (const r of rows.results ?? []) if (DISH_INGREDIENTS.get(r.dishId)?.includes(op.name)) using.add(r.mealId);
-    if (!using.size) return { ok: false, code: "invalid", reason: "清单中没有该食材，已刷新" };
-
     const now = Date.now();
-    const stmts: D1PreparedStatement[] = op.done
-      ? [...using].map((m) =>
-          db
-            .prepare(`INSERT OR IGNORE INTO shopping_done (kitchen_id, meal_id, name, updated_at) VALUES (?,?,?,?)`)
-            .bind(this.kitchenId, m, op.name, now),
-        )
-      : ids.map((m) => db.prepare(`DELETE FROM shopping_done WHERE meal_id = ? AND name = ?`).bind(m, op.name));
-    stmts.push(this.opSeen(op.reqId, null, now));
-    await db.batch(stmts);
+    if (!mealIds.length) {
+      // 操作已经满足也要去重，防止同号重试覆盖后续取消。
+      await this.opSeen(op.reqId, null, now).run();
+      if (this.broadcastPending) this.broadcast();
+      return { ok: true };
+    }
+    const change: BoughtChange = { mealIds, name: op.name, done: op.done };
+    const targets = JSON.stringify(mealIds);
+    const write = op.done
+      ? db.prepare(
+          `INSERT OR IGNORE INTO shopping_done (kitchen_id, meal_id, name, updated_at)
+           SELECT ?, value, ?, ? FROM json_each(?)`,
+        ).bind(this.kitchenId, op.name, now, targets)
+      : db.prepare(
+          `DELETE FROM shopping_done WHERE kitchen_id = ? AND name = ? AND meal_id IN (SELECT value FROM json_each(?))`,
+        ).bind(this.kitchenId, op.name, targets);
+    await db.batch([write, this.opSeen(op.reqId, null, now)]);
+    snap.bought = applyBoughtChange(snap.bought, change);
+    snap.seq = this.snapshotSeq(snap.today);
+    this.broadcast(change);
     return { ok: true };
   }
 
@@ -801,9 +831,13 @@ export class KitchenDO implements DurableObject {
     return normalizeName(r?.n) ?? "食客";
   }
 
-  private broadcast() {
+  private broadcast(change?: BoughtChange) {
     if (!this.snap) return;
-    const msg = JSON.stringify({ type: "snapshot", ...this.snap });
+    // 跨日或上次刷新失败时，需要用完整状态补齐其他设备缺失的变更。
+    const message: ServerMessage = change && !this.broadcastPending
+      ? { type: "boughtDelta", seq: this.snap.seq, ...change }
+      : { type: "snapshot", ...this.snap };
+    const msg = JSON.stringify(message);
     for (const ws of this.state.getWebSockets()) {
       try {
         ws.send(msg);
@@ -811,7 +845,10 @@ export class KitchenDO implements DurableObject {
         /* 连接已断，忽略 */
       }
     }
-    this.broadcastPending = false;
+    if (this.broadcastPending) {
+      this.state.storage.kv.delete("broadcastPending");
+      this.broadcastPending = false;
+    }
   }
 
   async webSocketClose(ws: WebSocket, code: number) {

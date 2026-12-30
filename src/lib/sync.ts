@@ -4,7 +4,8 @@
  * 点菜单 / 订单的跨设备同步。
  *
  * 点菜单（CartOp）离线优先：
- *   本地先改（乐观更新）→ 进 outbox → WS 发出（转 inflight）→ 服务端广播快照 → 覆盖本地。
+ *   本地先改（乐观更新）→ 进 outbox → WS 发出（转 inflight）→ 按 opId 确认或撤销。
+ *   快照和买菜差量共享序号，缺失差量时拉取完整快照，保留未确认的本地操作。
  *   断网照常加菜，重连后 outbox 自动回放；掉线时 inflight 退回 outbox 重发。
  *
  * 订单类操作（RequestOp）必须在线：request() 发出后等服务端 ack，
@@ -153,12 +154,39 @@ export function connect() {
   ws = sock;
   // 心跳定时器跟着这条连接走：旧连接迟到的 onclose 不能把新连接的心跳停掉
   let heartbeat: ReturnType<typeof setInterval> | null = null;
+  // 每条连接都从首份快照建立基线。旧 socket 的消息在 onmessage 入口丢弃。
+  let seq = -1;
+  let pulling = false;
+  type Receipt = Extract<ServerMessage, { type: "ack" }>;
+  const waiting: Receipt[] = [];
+
+  function pull() {
+    if (pulling || sock.readyState !== WebSocket.OPEN) return;
+    pulling = true;
+    sock.send(JSON.stringify({ type: "pull" }));
+  }
+
+  function acknowledge(msg: Receipt) {
+    // 正常先收到快照或差量，再收到回执。缺包时等补齐基线再撤掉乐观更新。
+    if (msg.ok && msg.seq !== undefined && msg.seq > seq) {
+      waiting.push(msg);
+      pull();
+      return;
+    }
+    if ("opId" in msg) {
+      useCart.getState().settleCart(msg.opId);
+      return;
+    }
+    settle(msg.reqId, { ok: msg.ok, reason: msg.reason, code: msg.code, mealId: msg.mealId });
+    // 未明确拒绝的请求可能已写入，只是服务端刷新失败。
+    if (!msg.ok && !msg.code) pull();
+  }
 
   sock.onopen = () => {
     if (ws !== sock) return;
     attempt = 0;
     // 刷新后 localStorage 里可能还留着上条连接的 inflight，先排回 outbox 重放。
-    // set/remove/clear 都是幂等的绝对值操作，服务端已处理过时重发也安全。
+    // 重发沿用原 opId，服务端已处理过时只补发回执。
     useCart.getState().requeueInflight();
     flush();
     // 先重发上条连接未确认的请求。online 监听器会同步发送离线勾选，不能再重发它们。
@@ -180,21 +208,32 @@ export function connect() {
       return;
     }
     const st = useCart.getState();
-    if (msg.type === "snapshot") {
-      try {
-        sessionStorage.removeItem(RELOAD_FLAG);
-      } catch {}
-      st.applySnapshot(msg);
-    } else if (msg.type === "ack") {
-      settle(msg.reqId, { ok: msg.ok, reason: msg.reason, code: msg.code, mealId: msg.mealId });
-      // 未明确拒绝的请求可能已写入，只是服务端刷新失败。拉取快照，不重做写入。
-      if (!msg.ok && !msg.code && sock.readyState === WebSocket.OPEN) {
-        sock.send(JSON.stringify({ type: "pull" }));
+    if (msg.type === "snapshot" || msg.type === "boughtDelta") {
+      if (!Number.isSafeInteger(msg.seq) || msg.seq < seq) return;
+      if (msg.type === "snapshot") pulling = false;
+      if (msg.seq === seq) return;
+      if (msg.type === "snapshot") {
+        try {
+          sessionStorage.removeItem(RELOAD_FLAG);
+        } catch {}
+        st.applySnapshot(msg);
+      } else {
+        if (seq < 0 || msg.seq !== seq + 1) {
+          pull();
+          return;
+        }
+        st.applyBoughtDelta(msg);
       }
+      seq = msg.seq;
+      for (const ack of waiting.splice(0)) acknowledge(ack);
+    } else if (msg.type === "ack") {
+      acknowledge(msg);
+    } else if (msg.type === "reject") {
+      if (st.settleCart(msg.opId)) st.onDenied?.(msg.reason);
+      if (!msg.code) pull();
     } else if (msg.type === "denied") {
       st.onDenied?.(msg.reason ?? "没有权限");
-      // 服务端拒绝了，拉一次权威状态把乐观更新回滚掉
-      sock.send(JSON.stringify({ type: "pull" }));
+      pull();
     } else if (msg.type === "reload") {
       handleReload();
     }

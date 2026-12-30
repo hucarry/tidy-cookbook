@@ -8,7 +8,7 @@ import type { Slot } from "./meal-time";
  * 客户端连接 /api/sync 时带 ?v=；服务端发现低于此版本时，对 v>=2 的页面回 { type: "reload" }（自动刷新一次），
  * 更早的页面回 denied 提示手动刷新
  */
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 /** 点菜单里的一行 */
 export type CartItem = {
@@ -58,7 +58,20 @@ export type Meal = {
 /** 买菜勾选：某张订单的某个食材已买 */
 export type BoughtMark = { mealId: string; name: string };
 
+/** 一次勾选实际涉及的订单。服务端、差量接收方和乐观更新共用同一套合并规则。 */
+export type BoughtChange = { mealIds: string[]; name: string; done: boolean };
+
+export function applyBoughtChange(marks: BoughtMark[], change: BoughtChange): BoughtMark[] {
+  const { mealIds, name, done } = change;
+  const ids = new Set(mealIds);
+  if (!done) return marks.filter((m) => m.name !== name || !ids.has(m.mealId));
+  for (const m of marks) if (m.name === name) ids.delete(m.mealId);
+  return ids.size ? [...marks, ...Array.from(ids, (mealId) => ({ mealId, name }))] : marks;
+}
+
 export type Snapshot = {
+  /** 厨房内单调递增的状态序号，快照和勾选差量共用。重复拉取同一状态不递增。 */
+  seq: number;
   /** 服务端认定的餐饮日（凌晨 4 点切日），前端一律以此为「今天」 */
   today: string;
   /** 点菜单 */
@@ -71,14 +84,16 @@ export type Snapshot = {
   stats: Record<string, number>;
 };
 
-/** 点菜单操作：断网可排队，重放幂等（qty 为绝对值） */
-export type CartOp =
+export type CartAction =
   | { type: "set"; dishId: string; qty: number; ts: number }
   | { type: "removeMany"; dishIds: string[]; ts: number }
   | { type: "clear"; ts: number };
 
+/** 入队时分配 opId，离线持久化和重发均使用原 ID。 */
+export type CartOp = CartAction & { opId: string };
+
 /**
- * 需要回执的操作：必须在线，带 reqId，服务端回 ack。
+ * 订单及勾选请求：在线发出，带 reqId，服务端回 ack。
  * reqId 由客户端生成（crypto.randomUUID），服务端用它去重，重发不会重复下单。
  */
 export type RequestOp =
@@ -99,16 +114,22 @@ export type RequestOp =
     }
   | { type: "deleteMeal"; reqId: string; mealId: string }
   /** 勾选 / 取消勾选买菜清单里的一项（合并后的食材可能涉及多张订单） */
-  | { type: "buy"; reqId: string; mealIds: string[]; name: string; done: boolean };
+  | ({ type: "buy"; reqId: string } & BoughtChange);
 
 export type ClientMessage = CartOp | RequestOp | { type: "pull" };
 
 export type ServerMessage =
   | ({ type: "snapshot" } & Snapshot)
+  | ({ type: "boughtDelta"; seq: number } & BoughtChange)
+  /** 点菜单回执只发给操作发起方。成功时先发送对应状态，再确认。 */
+  | { type: "ack"; opId: string; seq: number; ok: true }
+  | { type: "reject"; opId: string; reason: string; code?: "forbidden" | "invalid" }
   | {
       type: "ack";
       reqId: string;
       ok: boolean;
+      /** 勾选成功时对应的状态序号，包括同号重试。 */
+      seq?: number;
       /** ok=false 时：给人看的原因 */
       reason?: string;
       /** 冲突等可识别的失败 */

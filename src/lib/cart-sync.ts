@@ -1,32 +1,25 @@
-import type { CartItem, CartOp } from "./protocol.ts";
+import type { CartAction, CartItem, CartOp } from "./protocol.ts";
 
-/** 判断一份服务端点菜单是否已经反映了某个点菜单操作。 */
-export function isCartOpApplied(items: CartItem[], op: CartOp): boolean {
-  switch (op.type) {
-    case "set": {
-      const item = items.find((i) => i.dishId === op.dishId);
-      return op.qty <= 0 ? !item : item?.qty === op.qty;
-    }
-    case "removeMany": {
-      const ids = new Set(op.dishIds);
-      return items.every((item) => !ids.has(item.dishId));
-    }
-    case "clear":
-      return items.length === 0;
-  }
+/** 旧缓存没有 opId。只在入队或首次读回旧操作时分配，保留已发操作的 ID。 */
+export function withCartId(op: CartAction & { opId?: string }): CartOp {
+  const opId = typeof op.opId === "string" && op.opId
+    ? op.opId
+    : globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  return { ...op, opId };
 }
 
 function applyCartOp(items: CartItem[], op: CartOp, fallback: CartItem[]): CartItem[] {
   switch (op.type) {
     case "set": {
-      const without = items.filter((item) => item.dishId !== op.dishId);
-      if (op.qty <= 0) return without;
-      const old = items.find((item) => item.dishId === op.dishId);
+      if (op.qty <= 0) return items.filter((item) => item.dishId !== op.dishId);
+      if (items.some((item) => item.dishId === op.dishId)) {
+        return items.map((item) => item.dishId === op.dishId ? { ...item, qty: op.qty } : item);
+      }
       const local = fallback.find((item) => item.dishId === op.dishId);
       return [
-        ...without,
+        ...items,
         {
-          ...(old ?? local ?? { dishId: op.dishId, addedAt: op.ts }),
+          ...(local ?? { addedAt: op.ts }),
           dishId: op.dishId,
           qty: op.qty,
         },
@@ -44,21 +37,17 @@ function applyCartOp(items: CartItem[], op: CartOp, fallback: CartItem[]): CartI
 /**
  * 把本地尚未确认的操作重新叠到服务端快照上。
  *
- * inflight 是按发送顺序排列的。快照只能确认一个连续前缀，遇到第一个
- * 未反映的操作就停止确认，避免空的旧快照错误地确认后续 clear 等操作。
+ * 快照可能来自其他设备，不能按数量推断操作是否成功。
+ * 收到 ack / reject 才移除对应的 inflight，其余操作按原顺序重放。
  */
 export function reconcileCartSnapshot(
   serverItems: CartItem[],
   inflight: CartOp[],
   outbox: CartOp[],
   fallback: CartItem[] = [],
+  settledId?: string,
 ): { items: CartItem[]; inflight: CartOp[] } {
-  let confirmed = 0;
-  while (confirmed < inflight.length && isCartOpApplied(serverItems, inflight[confirmed])) {
-    confirmed += 1;
-  }
-
-  const pendingInflight = inflight.slice(confirmed);
+  const pendingInflight = settledId ? inflight.filter((op) => op.opId !== settledId) : inflight;
   const pending = [...pendingInflight, ...outbox];
   let items = serverItems;
   for (const op of pending) items = applyCartOp(items, op, fallback);
