@@ -17,11 +17,16 @@ import {
   preloadPriorityImages,
   scheduleIdlePreload,
 } from "@/lib/images";
-import { DishCard } from "./dish-card";
+import { DishCard, useDishActionFocus } from "./dish-card";
 
 function subscribeVisibility(notify: () => void) {
   document.addEventListener("visibilitychange", notify);
   return () => document.removeEventListener("visibilitychange", notify);
+}
+
+/** 搜索输入和卡片操作不触发页面快捷键，保留焦点导航和退出。 */
+function isolateMenuKey(e: React.KeyboardEvent) {
+  if (e.key !== "Tab" && e.key !== "Escape") e.stopPropagation();
 }
 
 export function MenuView() {
@@ -37,6 +42,7 @@ export function MenuView() {
   const searching = q.trim().length > 0;
 
   const headerRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   /** 点击跳转期间锁住滚动高亮，滚到目标位置（或超时、用户触屏）才解锁 */
   const lockRef = useRef<{ y: number; until: number } | null>(null);
   const glideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -45,6 +51,7 @@ export function MenuView() {
   /** 每个小类点了几「样」菜（去重后的品种数，不是份数）。
    *  份数已由底部购物车角标承担，这里显示品种数才不重复。 */
   const cartItems = useCart((s) => s.items);
+  const rememberAction = useDishActionFocus(cartItems);
   const pickedBySub = useMemo(() => {
     const m = new Map<SubId, number>();
     for (const it of cartItems) {
@@ -247,18 +254,31 @@ export function MenuView() {
         </aside>
 
         {/* ── 右侧列表 ───────────────────────── */}
-        <div className="min-w-0 flex-1">
+        <div
+          className="min-w-0 flex-1"
+          onClickCapture={rememberAction}
+          onKeyDown={isolateMenuKey}
+          onKeyUp={isolateMenuKey}
+        >
           <div ref={headerRef} className="sticky top-0 z-10 bg-paper/90 px-3.5 pt-3 pb-2.5 backdrop-blur-lg hairline-b">
             <div className="flex items-center gap-2 rounded-full border border-line bg-card px-3 py-2">
               <MagnifyingGlass size={15} className="shrink-0 text-ink-3" />
               <input
+                ref={searchRef}
                 value={q}
                 onChange={(e) => setQ(e.target.value)}
                 placeholder="搜菜名、拼音首字母、食材"
                 className="min-w-0 flex-1 bg-transparent text-[13px] text-ink outline-none placeholder:text-ink-3"
               />
               {q && (
-                <button type="button" onClick={() => setQ("")} aria-label="清空">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQ("");
+                    searchRef.current?.focus({ preventScroll: true });
+                  }}
+                  aria-label="清空"
+                >
                   <X size={14} className="text-ink-3" />
                 </button>
               )}

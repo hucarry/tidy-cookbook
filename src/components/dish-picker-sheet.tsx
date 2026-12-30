@@ -1,6 +1,15 @@
 "use client";
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { MagnifyingGlass, Minus, Plus, X } from "@phosphor-icons/react";
 import { categories, dishes, getDish, sections } from "@/data/dishes";
 import type { Dish, SubId } from "@/data/types";
@@ -10,14 +19,15 @@ import { searchDishes } from "@/lib/search";
 import { catTheme } from "@/lib/theme";
 import { cn, haptic } from "@/lib/utils";
 import { useBackClose } from "@/lib/use-back-close";
+import { useDishActionFocus } from "./dish-card";
 import { DishThumb } from "./dish-thumb";
 
 /** 订单编辑草稿里的一行 */
 export type DraftItem = { dishId: string; qty: number };
 
 const MAX_QTY = 99;
-/** 搜索结果最多渲染多少道，避免一次塞几百行 */
-const MAX_RESULTS = 60;
+/** 搜索结果分批追加，避免一次渲染几百行 */
+const RESULT_PAGE_SIZE = 60;
 /** 一张卡片（52 缩略图 + 内边距 + 边框）加间距的高度，估算分段高度给 content-visibility 用 */
 const CARD_H = 78;
 const SEC_HEAD_H = 46;
@@ -91,7 +101,7 @@ export function QtyStepper({
 
 /**
  * 独立的全屏选菜弹窗：叠在订单编辑面板之上。
- * 加的菜只进编辑草稿（onSetQty），不碰点菜单。✕ 和「好了」效果一样，改动都留在草稿里。
+ * 加的菜只进编辑草稿（onSetQty），关闭时保留草稿。
  */
 export function DishPickerSheet({
   open,
@@ -108,6 +118,30 @@ export function DishPickerSheet({
   onSetQty: (dishId: string, qty: number) => void;
 }) {
   useBackClose(open, onClose);
+
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closePicker = useEffectEvent(onClose);
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!open || !dialog) return;
+    const previous = document.activeElement;
+    dialog.focus({ preventScroll: true });
+    // 外层 Radix 抽屉在 document 捕获 Escape，要先在 window 区分选菜层内的按键。
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || !(e.target instanceof Node) || !dialog.contains(e.target)) return;
+      e.stopPropagation();
+      if (e.defaultPrevented || e.isComposing || e.repeat) return;
+      e.preventDefault();
+      closePicker();
+    };
+    window.addEventListener("keydown", onEscape, true);
+    return () => {
+      window.removeEventListener("keydown", onEscape, true);
+      if (previous instanceof HTMLElement && dialog.contains(document.activeElement)) {
+        previous.focus({ preventScroll: true });
+      }
+    };
+  }, [open]);
 
   // 打开后先挂载、下一帧再滑入；关闭时先滑出、动画结束再卸载
   const [mounted, setMounted] = useState(open);
@@ -168,9 +202,14 @@ export function DishPickerSheet({
       onWheel={(e) => e.stopPropagation()}
     >
       <div
+        ref={dialogRef}
         role="dialog"
+        tabIndex={-1}
+        aria-modal="true"
         aria-label="添加菜品"
-        className="absolute inset-0 flex flex-col bg-paper"
+        onKeyDown={handlePickerKeyDown}
+        onKeyUp={(e) => e.stopPropagation()}
+        className="absolute inset-0 flex flex-col bg-paper outline-none"
         style={{
           transform: shown ? `translateY(${dragY}px)` : "translateY(100%)",
           transition: dragging ? "none" : "transform 300ms cubic-bezier(0.32, 0.72, 0, 1)",
@@ -190,6 +229,20 @@ export function DishPickerSheet({
       </div>
     </div>
   );
+}
+
+/** 按键只在当前层处理，Tab 不能移到被遮住的订单表单。 */
+function handlePickerKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+  e.stopPropagation();
+  if (e.key !== "Tab" || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+  const controls = e.currentTarget.querySelectorAll<HTMLElement>("input, button:enabled");
+  const first = controls[0];
+  const last = controls[controls.length - 1];
+  const atStart = e.target === first || e.target === e.currentTarget;
+  if (e.shiftKey ? atStart : e.target === last) {
+    e.preventDefault();
+    (e.shiftKey ? last : first).focus();
+  }
 }
 
 /** 标题区：整块都能按住下滑关闭 */
@@ -212,10 +265,13 @@ function PickerBody({
   onClose: () => void;
 }) {
   const [q, setQ] = useState("");
+  const [limit, setLimit] = useState(RESULT_PAGE_SIZE);
   const [active, setActive] = useState<SubId>(sections[0].key as SubId);
   const searching = q.trim().length > 0;
 
+  const searchRef = useRef<HTMLInputElement>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const resultListRef = useRef<HTMLDivElement>(null);
   const tailRef = useRef<HTMLDivElement>(null);
   const railRef = useRef<HTMLElement>(null);
   const secRefs = useRef(new Map<string, HTMLElement>());
@@ -229,6 +285,7 @@ function PickerBody({
   const added = items.reduce((n, i) => n + (initialIds.has(i.dishId) ? 0 : 1), 0);
 
   const qtyOf = useMemo(() => new Map(items.map((i) => [i.dishId, i.qty])), [items]);
+  const rememberAction = useDishActionFocus(items);
 
   // 每个小类里已选了几样（品种数），挂在左栏上
   const pickedBySub = useMemo(() => {
@@ -241,6 +298,18 @@ function PickerBody({
   }, [items]);
 
   const results = useMemo(() => (searching ? searchDishes(dishes, q) : []), [q, searching]);
+  const hasMore = results.length > limit;
+  const changeQuery = (value: string) => {
+    setQ(value);
+    setLimit(RESULT_PAGE_SIZE);
+  };
+
+  // 追加后从第一道新菜继续键盘操作，避免按钮移走或消失时丢失焦点。
+  useLayoutEffect(() => {
+    if (limit <= RESULT_PAGE_SIZE) return;
+    const firstNew = resultListRef.current?.children[limit - RESULT_PAGE_SIZE];
+    firstNew?.querySelector("button")?.focus({ preventScroll: true });
+  }, [limit]);
 
   /** 小类顶端对齐滚动容器顶部所需的 scrollTop；不超过可滚范围 */
   const sectionTop = useCallback((key: string) => {
@@ -373,13 +442,21 @@ function PickerBody({
         <div className="flex items-center gap-2 rounded-full border border-line bg-card px-3 py-2">
           <MagnifyingGlass size={15} className="shrink-0 text-ink-3" />
           <input
+            ref={searchRef}
             value={q}
-            onChange={(e) => setQ(e.target.value)}
+            onChange={(e) => changeQuery(e.target.value)}
             placeholder="搜菜名、拼音首字母、食材"
             className="min-w-0 flex-1 bg-transparent text-[13px] text-ink outline-none placeholder:text-ink-3"
           />
           {q && (
-            <button type="button" onClick={() => setQ("")} aria-label="清空">
+            <button
+              type="button"
+              onClick={() => {
+                changeQuery("");
+                searchRef.current?.focus({ preventScroll: true });
+              }}
+              aria-label="清空"
+            >
               <X size={14} className="text-ink-3" />
             </button>
           )}
@@ -461,20 +538,30 @@ function PickerBody({
         {/* 右侧：连续滚动的菜品列表（弹窗内独立滚动容器） */}
         <div
           ref={scrollerRef}
+          onClickCapture={rememberAction}
           data-vaul-no-drag
           className="no-scrollbar relative min-w-0 flex-1 overflow-y-auto overscroll-contain px-3.5"
         >
           {searching ? (
             <div className="pt-3 pb-8">
-              <p className="mb-2.5 text-[11px] text-ink-3">
+              <p role="status" className="mb-2.5 text-[11px] text-ink-3">
                 找到 <span className="tabular-nums text-ink">{results.length}</span> 道
-                {results.length > MAX_RESULTS && `，先显示前 ${MAX_RESULTS} 道`}
+                {hasMore && `，已显示 ${limit} 道`}
               </p>
-              <div className="space-y-2">
-                {results.slice(0, MAX_RESULTS).map((d) => (
+              <div ref={resultListRef} className="space-y-2">
+                {results.slice(0, limit).map((d) => (
                   <PickCard key={d.id} dish={d} qty={qtyOf.get(d.id) ?? 0} onSetQty={onSetQty} />
                 ))}
               </div>
+              {hasMore && (
+                <button
+                  type="button"
+                  onClick={() => setLimit((n) => n + RESULT_PAGE_SIZE)}
+                  className="mt-3 w-full rounded-full border border-line bg-card py-3 text-[13px] font-medium text-accent active:bg-paper-2"
+                >
+                  继续显示（剩余 {results.length - limit} 道）
+                </button>
+              )}
               {results.length === 0 && (
                 <p className="py-16 text-center font-display text-[15px] text-ink-3">没有这道菜</p>
               )}
@@ -546,6 +633,7 @@ const PickCard = memo(function PickCard({
   const tag = dish.tags[0];
   return (
     <div
+      data-dish-card
       className={cn(
         "flex items-center gap-2.5 rounded-card border bg-card p-2",
         qty > 0 ? "border-accent/40" : "border-line",
