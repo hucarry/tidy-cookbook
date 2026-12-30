@@ -24,6 +24,7 @@ import { useTabs } from "@/lib/tab-store";
 import { ui } from "@/lib/ui";
 import { cn, haptic } from "@/lib/utils";
 import { useGuard } from "@/lib/use-guard";
+import { AccountSheet } from "./account-sheet";
 import { Avatar } from "./avatar";
 import { CookingHeatmap } from "./cooking-heatmap";
 import { HeatmapDetail } from "./heatmap-detail-view";
@@ -32,6 +33,7 @@ import { MealTicket } from "./meal-ticket";
 export function HistoryView() {
   const me = useAuth((s) => s.me);
   const doLogout = useAuth((s) => s.logout);
+  const [accountOpen, setAccountOpen] = useState(false);
   const range = useHistory((s) => s.range);
   const cache = useHistory((s) => s.cache);
   const setRange = useHistory((s) => s.setRange);
@@ -266,26 +268,37 @@ export function HistoryView() {
           </div>
 
           {me && (
-            <button
-              type="button"
-              aria-label={`${me.displayName}，点此退出登录`}
-              onClick={() =>
-                confirm({
-                  title: `退出 ${me.displayName}？`,
-                  confirmText: "退出",
-                  onConfirm: () => void doLogout(),
-                })
-              }
-              className="flex shrink-0 items-center gap-2 rounded-full border border-line bg-card py-1 pr-3 pl-1 transition active:scale-95"
-            >
-              <Avatar name={me.displayName} className="size-[26px] text-[12px]" />
-              <span className="text-left leading-tight">
-                <span className="block text-[12px] text-ink">{me.displayName}</span>
-                <span className="block text-[9.5px] text-ink-3">
-                  {me.role === "owner" ? "厨神" : "客人"}
+            <>
+              <button
+                type="button"
+                aria-label={`${me.displayName}，点此修改密码或退出登录`}
+                onClick={() => {
+                  haptic(6);
+                  setAccountOpen(true);
+                }}
+                className="flex shrink-0 items-center gap-2 rounded-full border border-line bg-card py-1 pr-3 pl-1 transition active:scale-95"
+              >
+                <Avatar name={me.displayName} className="size-[26px] text-[12px]" />
+                <span className="text-left leading-tight">
+                  <span className="block text-[12px] text-ink">{me.displayName}</span>
+                  <span className="block text-[9.5px] text-ink-3">
+                    {me.role === "owner" ? "厨神" : "客人"}
+                  </span>
                 </span>
-              </span>
-            </button>
+              </button>
+              <AccountSheet
+                open={accountOpen}
+                me={me}
+                onOpenChange={setAccountOpen}
+                onLogout={() =>
+                  confirm({
+                    title: `退出 ${me.displayName}？`,
+                    confirmText: "退出",
+                    onConfirm: () => void doLogout(),
+                  })
+                }
+              />
+            </>
           )}
         </div>
 

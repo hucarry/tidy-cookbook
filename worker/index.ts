@@ -5,6 +5,7 @@
 import {
   CLEAR_COOKIE,
   clearLoginFail,
+  changePassword,
   FAIL_WINDOW_MS,
   login,
   loginBlockedFor,
@@ -13,7 +14,6 @@ import {
   readCookie,
   readToken,
   wsProtocol,
-  register,
   renewSession,
   resolveSession,
   sessionCookie,
@@ -130,16 +130,7 @@ export default {
       }
 
       if (url.pathname === "/api/register" && req.method === "POST") {
-        const body = await readBody(req);
-        const username = str(body.username).trim();
-        const password = str(body.password);
-        if (!username || !password) return json({ error: "请填用户名和密码" }, { status: 400 });
-        const r = await register(env.DB, username, password, str(body.displayName) || username);
-        if ("error" in r) return json(r, { status: 400 });
-        return json(
-          { user: withTrial(env, r.user), token: r.token },
-          { headers: { "Set-Cookie": sessionCookie(r.token) } },
-        );
+        return json({ error: "仅限内部账号登录，已关闭注册" }, { status: 403 });
       }
 
       if (url.pathname === "/api/logout" && req.method === "POST") {
@@ -151,6 +142,17 @@ export default {
       const session = await resolveSession(env.DB, token);
       if (!session) return json({ error: "未登录" }, { status: 401 });
       const user = withTrial(env, session);
+
+      if (url.pathname === "/api/password" && req.method === "POST") {
+        const body = await readBody(req);
+        const oldPassword = str(body.oldPassword);
+        const newPassword = str(body.newPassword);
+        if (!oldPassword || !newPassword)
+          return json({ error: "请填写原密码和新密码" }, { status: 400 });
+        const r = await changePassword(env.DB, user.id, oldPassword, newPassword, token);
+        if ("error" in r) return json(r, { status: 400 });
+        return json({ ok: true });
+      }
 
       if (url.pathname === "/api/me") {
         // 每次打开都顺手续期；cookie 被浏览器清掉时（只靠 localStorage 令牌认出来的），也一并补发

@@ -146,6 +146,41 @@ export async function login(
   };
 }
 
+/** 修改当前登录用户的密码（验证原密码，允许 4 位及以上）。 */
+export async function changePassword(
+  db: D1Database,
+  userId: string,
+  oldPassword: string,
+  newPassword: string,
+  currentToken: string | null,
+): Promise<{ ok: true } | { error: string }> {
+  if (newPassword.length < 4) return { error: "新密码至少 4 位" };
+  if (newPassword.length > 128) return { error: "新密码太长了" };
+  const row = await db
+    .prepare(`SELECT pw_hash, pw_salt FROM user WHERE id = ?`)
+    .bind(userId)
+    .first<{ pw_hash: string; pw_salt: string }>();
+  if (!row) return { error: "账号不存在" };
+  const got = await derive(oldPassword, row.pw_salt);
+  if (!sameSecret(got, row.pw_hash)) return { error: "原密码不对" };
+
+  const salt = randomHex(16);
+  const pwHash = await derive(newPassword, salt);
+  await db
+    .prepare(`UPDATE user SET pw_hash = ?, pw_salt = ? WHERE id = ?`)
+    .bind(pwHash, salt, userId)
+    .run();
+
+  // 让该账号其他设备上的旧会话失效，保留当前设备登录态
+  if (currentToken) {
+    await db
+      .prepare(`DELETE FROM session WHERE user_id = ? AND token != ?`)
+      .bind(userId, currentToken)
+      .run();
+  }
+  return { ok: true };
+}
+
 /** 注册。一律 guest 角色，并入同一个厨房。 */
 export async function register(
   db: D1Database,
