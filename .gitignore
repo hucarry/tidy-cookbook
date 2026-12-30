@@ -13,6 +13,9 @@
 # testing
 /coverage
 
+# 本地 Git 工作树
+/.worktrees/
+
 # next.js
 /.next/
 /out/
