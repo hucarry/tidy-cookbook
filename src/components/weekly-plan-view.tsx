@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CaretDown, Plus } from "@phosphor-icons/react";
 import { toast } from "sonner";
 import { Drawer } from "vaul";
@@ -8,8 +8,9 @@ import { getDish } from "@/data/dishes";
 import { useConfirm } from "@/lib/confirm-store";
 import { prepTabIcon } from "@/lib/icons";
 import { newReqId } from "@/lib/meal-actions";
-import { addDays, isMealOver, mealKey, shortDate, slotName, SLOTS, weekdayOf, type Slot } from "@/lib/meal-time";
+import { addDays, isMealOver, mealKey, planDays, shortDate, slotName, SLOTS, weekdayOf, type Slot } from "@/lib/meal-time";
 import type { confirmPlanSlot, savePlanSlot } from "@/lib/plan-actions";
+import { buildPlanBatch, runPlanBatch, type PlanBatchMode, type PlanBatchRow } from "@/lib/plan-batch";
 import type { Meal, PlanItem, PlanSlot } from "@/lib/protocol";
 import { buildShoppingList } from "@/lib/shopping";
 import { getSyncStatus, useSyncStatus, wakeUp } from "@/lib/sync";
@@ -55,13 +56,18 @@ function mergeChanges(meal: Meal, items: readonly DraftItem[]) {
   );
 }
 
-// 确认框可以跨过断线或饭点，发送前再检查一次。
-function canSubmit(date: string, slot: Slot, today: string) {
+function checkOnline() {
   // 浏览器已经断网时，WebSocket 的断开事件可能还没到。
   if (getSyncStatus() !== "online" || (typeof navigator !== "undefined" && navigator.onLine === false)) {
     toast("离线中，请联网后重试");
     return false;
   }
+  return true;
+}
+
+// 确认框可以跨过断线或饭点，发送前再检查一次。
+function canSubmit(date: string, slot: Slot, today: string) {
+  if (!checkOnline()) return false;
   if (isMealOver(date, slot, Date.now(), today)) {
     toast("已过饭点，只能查看这餐");
     return false;
@@ -81,6 +87,7 @@ export function WeeklyPlanView({
   const [filter, setFilter] = useState<(typeof FILTERS)[number]["id"]>("usual");
   // 抽屉收起时保留内容做退场动画，每次打开（包括同一餐）重新取快照。
   const [editor, setEditor] = useState<{ seq: number; base: SlotDraft } | null>(null);
+  const [batch, setBatch] = useState<{ seq: number; mode: PlanBatchMode; rows: PlanBatchRow[] } | null>(null);
   const [placing, setPlacing] = useState<string | null>(null);
   const confirmIds = useRef(new Map<string, string>());
   const now = useMinuteClock();
@@ -102,6 +109,15 @@ export function WeeklyPlanView({
       seq: (last?.seq ?? 0) + 1,
       base: slotDraft(date, slot, plan),
     }));
+  };
+
+  const openBatch = (mode: PlanBatchMode, at: number) => {
+    if (placing) return;
+    const rows = buildPlanBatch({
+      mode, monday, today, planSlots, existingMeals, now: at, newReqId,
+      hasDish: (id) => !!getDish(id),
+    });
+    setBatch((last) => ({ seq: (last?.seq ?? 0) + 1, mode, rows }));
   };
 
   const place = (plan: PlanSlot, orders: Meal[]) => {
@@ -181,6 +197,27 @@ export function WeeklyPlanView({
         </p>
       )}
       <Estimate key={monday} plans={planSlots} start={monday} end={days[6]} now={now} today={today} />
+
+      <div role="group" aria-label="整周操作" className="flex gap-2">
+        {week === 0 && (
+          <button
+            type="button"
+            disabled={!!placing}
+            onClick={() => openBatch("copy", Date.now())}
+            className={cn(ui.chip, ui.chipOff, "flex-1 px-2")}
+          >
+            复制本周到下周
+          </button>
+        )}
+        <button
+          type="button"
+          disabled={!!placing}
+          onClick={() => openBatch("confirm", Date.now())}
+          className={cn(ui.chip, ui.chipSoft, "flex-1 px-2")}
+        >
+          整周预览确认
+        </button>
+      </div>
 
       <div role="group" aria-label="筛选餐次" className="grid grid-cols-6 gap-1">
         {FILTERS.map(({ id, name }) => (
@@ -289,6 +326,23 @@ export function WeeklyPlanView({
         );
       })}
 
+      {batch && (
+        <BatchSheet
+          key={batch.seq}
+          mode={batch.mode}
+          initial={batch.rows}
+          today={today}
+          planSlots={planSlots}
+          existingMeals={existingMeals}
+          online={online}
+          onSaveSlot={onSaveSlot}
+          onConfirmSlot={onConfirmSlot}
+          onShowNextWeek={() => {
+            setWeek(1);
+            setFilter("usual");
+          }}
+        />
+      )}
       {editor && (
         <SlotEditor
           key={editor.seq}
@@ -301,6 +355,161 @@ export function WeeklyPlanView({
         />
       )}
     </section>
+  );
+}
+
+type BatchSnapshot = Pick<WeeklyPlanViewProps, "today" | "planSlots" | "existingMeals">;
+
+function BatchSheet({
+  mode, initial, today, planSlots, existingMeals, online, onSaveSlot, onConfirmSlot, onShowNextWeek,
+}: Omit<WeeklyPlanViewProps, "onConfirmed"> & {
+  mode: PlanBatchMode;
+  initial: PlanBatchRow[];
+  online: boolean;
+  onShowNextWeek: () => void;
+}) {
+  const [open, setOpen] = useState(true);
+  const [rows, setRows] = useState(initial);
+  const locked = useRef(false);
+  const live = useRef<BatchSnapshot | null>(null);
+  // 队列等待回执时其他设备仍可写入。只用最新快照拦截冲突，不替换已预览的请求。
+  useLayoutEffect(() => {
+    live.current = { today, planSlots, existingMeals };
+    return () => { live.current = null; };
+  }, [today, planSlots, existingMeals]);
+
+  const close = () => {
+    if (!locked.current) setOpen(false);
+  };
+  useBackClose(open, close);
+
+  const run = async (retryIndex?: number) => {
+    if (!open || !online || locked.current) return;
+    locked.current = true;
+    try {
+      await runPlanBatch(rows, {
+        current: () => live.current && checkOnline() ? { ...live.current, now: Date.now() } : null,
+        onSaveSlot,
+        onConfirmSlot,
+        onStale: wakeUp,
+        onChange: (index, next) => {
+          setRows((prev) => prev.map((row, i) => i === index ? next : row));
+        },
+      }, retryIndex);
+    } finally {
+      locked.current = false;
+    }
+  };
+
+  const copy = mode === "copy";
+  const busy = rows.some((row) => row.status === "sending");
+  const count = (status: PlanBatchRow["status"]) => rows.filter((row) => row.status === status).length;
+  const ready = count("ready");
+  const success = count("success");
+  const failed = count("failed");
+  const skipped = count("skipped");
+  const done = copy ? "已复制" : "已下单";
+  const showNext = copy && success > 0 && !busy && !ready && !failed
+    && rows[0].date >= planDays(today, 1)[0];
+
+  return (
+    <Drawer.Root open={open} onOpenChange={(next) => { if (!next) close(); }} dismissible={!busy}>
+      <Drawer.Portal>
+        <Drawer.Overlay className="fixed inset-0 z-50 bg-ink/35" />
+        <Drawer.Content className="fixed inset-x-0 bottom-0 z-50 mx-auto flex max-h-[92dvh] max-w-[520px] flex-col rounded-t-2xl border-t border-line bg-paper outline-none">
+          <div className="shrink-0 px-5 pt-3 pb-4">
+            <div className="mx-auto mb-4 h-1 w-10 rounded-full bg-line-2" />
+            <Drawer.Title className="font-display text-[18px] tracking-wide text-ink">
+              {copy ? "复制本周到下周" : "整周预览确认"}
+            </Drawer.Title>
+            <Drawer.Description className="mt-1 text-[12px] leading-relaxed text-ink-2">
+              {copy
+                ? "按下周日期列出，只填没有草稿和订单的餐次。本周草稿保留。"
+                : "包含所选周的全部草稿。已有订单的餐次会跳过，可回到单餐核对后合入。"}
+              逐餐提交，失败不影响其他餐，已成功的餐不会撤销。
+            </Drawer.Description>
+          </div>
+          <div className="no-scrollbar min-h-0 overflow-y-auto overscroll-contain px-4 pb-4">
+            {rows.length ? (
+              <GroupCard>
+                {rows.map((row, index) => {
+                  const label = `${shortDate(row.date, today)} · ${slotName(row.slot)}`;
+                  return (
+                    <GroupRow key={mealKey(row.date, row.slot)} inset={14} last={index === rows.length - 1}>
+                      <div className="px-3.5 py-3" aria-busy={row.status === "sending"}>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h3 className="font-display text-[14px] text-ink">{label}</h3>
+                          {row.status === "failed" ? (
+                            <button
+                              type="button"
+                              aria-label={`重试这餐 · ${label}`}
+                              disabled={busy || !online}
+                              className={cn(ui.chip, ui.chipSoft)}
+                              onClick={() => void run(index)}
+                            >
+                              重试这餐
+                            </button>
+                          ) : (
+                            <span className={cn("text-[12px]", row.status === "skipped" ? "text-ink-3" : "text-accent")}>
+                              {row.status === "skipped" ? `跳过 · ${row.reason}`
+                                : row.status === "success" ? done
+                                : row.status === "sending" ? "提交中…"
+                                : copy ? "待复制" : "待下单"}
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-1 text-[13px] leading-relaxed text-ink-2">{itemSummary(row.items)}</p>
+                        {row.status === "failed" && <p className="mt-1 text-[12px] text-chili">{row.reason}</p>}
+                      </div>
+                    </GroupRow>
+                  );
+                })}
+              </GroupCard>
+            ) : (
+              <p className="py-6 text-center text-[14px] text-ink-2">这一周还没有草稿</p>
+            )}
+          </div>
+          <div className="shrink-0 border-t border-line bg-card px-4 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
+            {rows.length > 0 && (
+              <p role="status" className="mb-2 text-center text-[12px] text-ink-2 tabular-nums">
+                {ready && !busy && !success && !failed
+                  ? `${copy ? "待复制" : "待下单"} ${ready} 餐`
+                  : `${done} ${success} 餐`}
+                {` · 跳过 ${skipped} 餐`}
+                {failed > 0 && ` · 待重试 ${failed} 餐`}
+                {busy && " · 提交中…"}
+                {!online && (ready > 0 || failed > 0) && " · 联网后可继续"}
+              </p>
+            )}
+            <div className="flex gap-3">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={close}
+                className="h-12 grow rounded-full border border-line px-5 text-[14px] whitespace-nowrap text-ink-2 disabled:opacity-50"
+              >
+                {ready || busy ? "取消" : "完成"}
+              </button>
+              {(ready > 0 || busy) && (
+                <button
+                  type="button"
+                  disabled={busy || !online}
+                  className={ui.primary}
+                  onClick={() => void run()}
+                >
+                  {busy ? "提交中…" : `${copy ? "确认复制" : "确认下单"} ${ready} 餐`}
+                </button>
+              )}
+              {showNext && (
+                <button type="button" className={ui.primary} onClick={() => { close(); onShowNextWeek(); }}>
+                  查看下周
+                </button>
+              )}
+            </div>
+          </div>
+        </Drawer.Content>
+      </Drawer.Portal>
+    </Drawer.Root>
   );
 }
 
