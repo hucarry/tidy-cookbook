@@ -1,16 +1,45 @@
 name: Deploy
 
 on:
+  pull_request:
   push:
     branches: [main]
   workflow_dispatch: # 允许在 Actions 页面手动触发
 
 concurrency:
-  group: deploy
+  # 每个 PR 只取消自己的旧检查，主分支推送和手动部署仍共用 deploy。
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.number) || 'deploy' }}
   cancel-in-progress: true # 连续推送时只部署最后一次
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: pnpm/action-setup@v4
+
+      - name: Test store sync
+        run: pnpm test:store-sync
+
+      - name: Test Worker consistency
+        run: node --no-warnings --experimental-strip-types --test tests/worker-consistency.test.mjs
+
+      - name: Check fresh D1 schema and legacy migrations in SQLite
+        run: node --no-warnings scripts/check-d1.mjs
+
   deploy:
+    needs: test
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
