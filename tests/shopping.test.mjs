@@ -5,7 +5,7 @@ import test from "node:test";
 // 让 Node 的 strip-types 测试支持应用中的无后缀 TS 导入和 JSON。
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (["../data/dishes", "./raw", "./ingredients"].includes(specifier)) {
+    if (["../data/dishes", "./raw", "./ingredients", "./protocol"].includes(specifier)) {
       return nextResolve(specifier + ".ts", context);
     }
     const resolved = nextResolve(specifier, context);

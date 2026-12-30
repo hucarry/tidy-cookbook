@@ -2,7 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as jsx from "react/jsx-runtime";
 import * as mealTime from "../src/lib/meal-time.ts";
+import * as protocol from "../src/lib/protocol.ts";
 import { cartStore, date, kitchen, line, load, syncClient } from "./meal-test-utils.mjs";
+
+function queuedBuy(snapshot, reqId, mealIds, name, done = true) {
+  const { useCart } = cartStore({ role: "guest" });
+  useCart.getState().applySnapshot(snapshot);
+  useCart.getState().queueBuy({ type: "buy", reqId, mealIds, name, done });
+  return useCart.getState().buyQueue[0];
+}
 
 test("访客不能乐观批删或重放旧版批删，单道移除仍可离线排队", () => {
   const me = { role: "guest" };
@@ -82,8 +90,11 @@ test("重连沿用点菜单 ID，快照不确认操作，拒绝只撤销对应�
   ws.open();
   assert.deepEqual(ws.sent, [a.opId, b.opId]);
   sockets[0].receive({ type: "reject", opId: a.opId, reason: "旧连接" });
-  ws.receive({ type: "snapshot", seq: 7, items: [line("1", 2)] });
+  ws.receive({ type: "snapshot", seq: 7, items: [line("1", 2), line("3", 4)] });
   assert.deepEqual(state().inflight, [a, b]);
+  assert.equal(state().qtyOf("1"), 2); // 首份快照可能已包含 a，不能再加成 4。
+  assert.equal(state().qtyOf("2"), 1);
+  assert.equal(state().qtyOf("3"), 4); // 其他菜照常同步。
   ws.receive({ type: "snapshot", seq: 8, items: [line("1", 3), line("2")] });
   ws.receive({ type: "reject", opId: a.opId, code: "invalid", reason: "拒绝" });
   ws.receive({ type: "reject", opId: a.opId, code: "invalid", reason: "重复" });
@@ -92,6 +103,7 @@ test("重连沿用点菜单 ID，快照不确认操作，拒绝只撤销对应�
   assert.equal(state().qtyOf("1"), 3);
   ws.receive({ type: "ack", opId: b.opId, ok: true, seq: 8 });
   assert.deepEqual(state().inflight, []);
+  assert.deepEqual(state().retryIds, []);
   assert.equal(state().qtyOf("2"), 1);
   sync.disconnect();
 });
@@ -102,10 +114,13 @@ test("勾选差量保留本地队列，忽略过期消息，缺失序号时只�
   const job = { type: "buy", reqId: "buy", mealIds: ["m"], name: "盐", done: true };
   const salt = { mealId: "m", name: "盐" };
   const egg = { mealId: "m", name: "蛋" };
+  const initial = { items: [line("1")], meals: [{ id: "m", rev: 1, items: [line("1")] }], bought: [] };
+  state().applySnapshot(initial);
   state().queueBuy(job);
+  const [queued] = state().buyQueue;
   const { sync, sockets: [ws] } = syncClient(store);
   ws.open();
-  ws.receive({ type: "snapshot", seq: 3, items: [line("1")], bought: [] });
+  ws.receive({ type: "snapshot", seq: 3, ...initial });
   const { items, stats, meals } = state();
   const delta = { type: "boughtDelta", seq: 4, mealIds: ["m"], name: "蛋", done: true };
   ws.receive(delta);
@@ -121,7 +136,7 @@ test("勾选差量保留本地队列，忽略过期消息，缺失序号时只�
   await Promise.resolve();
   assert.deepEqual(ws.sent, ["buy", "pull"]);
   assert.deepEqual(state().serverBought, [egg]);
-  assert.deepEqual(state().buyQueue, [job]);
+  assert.deepEqual(state().buyQueue, [queued]);
   ws.receive({ type: "snapshot", seq: 6, bought: [salt] });
   await Promise.resolve();
   assert.deepEqual(state().buyQueue, []);
@@ -135,6 +150,7 @@ function deleteCard(t, request, cart = { today: date }) {
   const history = { removeFromCache: t.mock.fn(), invalidateAll: t.mock.fn() };
   const actions = load("../src/lib/meal-actions.ts", {
     "./sync": sync,
+    "./protocol": protocol,
     "./history-store": { useHistory: { getState: () => history } },
     "./store": { useCart: { getState: () => cart } },
   });
@@ -298,12 +314,115 @@ test("点菜单写入失败按 ID 拒绝，不广播未提交的内容", async (
   assert.deepEqual((await send({ type: "pull" })).items, before.items);
 });
 
+test("两端从一份各加一份得到三份，自己的快照不重复叠加，丢回执休眠重发份数不变", async (t) => {
+  const k = kitchen(t);
+  const before = await k.send({ type: "pull" });
+  const clients = [0, 1].map(() => {
+    const store = cartStore({ role: "guest" });
+    const state = store.useCart.getState;
+    state().applySnapshot(before);
+    state().add("1");
+    const { sync, sockets: [ws] } = syncClient(store);
+    ws.open();
+    const [op] = ws.ops;
+    assert.equal(op.type, "delta");
+    assert.equal(op.delta, 1);
+    assert.ok(op.opId);
+    assert.equal(state().qtyOf("1"), 2);
+    return { op, ws, sync, state };
+  });
+  const [a, b] = clients;
+  assert.notEqual(a.op.opId, b.op.opId);
+  k.messages.length = 0;
+  await Promise.all([
+    k.room.webSocketMessage(k.ws, JSON.stringify(a.op)),
+    k.room.webSocketMessage(k.peer, JSON.stringify(b.op)),
+  ]);
+  const peerMessages = k.peer.send.mock.calls.map((call) => JSON.parse(call.arguments[0]));
+  assert.deepEqual(k.messages.map((msg) => msg.type), ["snapshot", "ack", "snapshot"]);
+  assert.deepEqual(peerMessages.map((msg) => msg.type), ["snapshot", "snapshot", "ack"]);
+  assert.equal(k.messages[0].cartOpId, a.op.opId);
+  assert.equal(peerMessages[0].cartOpId, undefined);
+  assert.equal(peerMessages[1].cartOpId, b.op.opId);
+  assert.equal(k.messages[2].cartOpId, undefined);
+  a.ws.receive(k.messages[0]);
+  assert.equal(a.state().qtyOf("1"), 2);
+  b.ws.receive(peerMessages[0]);
+  assert.equal(b.state().qtyOf("1"), 3);
+  assert.deepEqual(b.state().inflight, [b.op]);
+  a.ws.receive(k.messages[2]); // 丢弃第一端的独立 ack。
+  b.ws.receive(peerMessages[1]);
+  b.ws.receive(peerMessages[2]);
+  for (const client of clients) {
+    assert.equal(client.state().qtyOf("1"), 3);
+    assert.deepEqual(client.state().inflight, []);
+    client.sync.disconnect();
+  }
+  k.restart();
+  assert.equal((await k.send(a.op)).ok, true);
+  assert.equal(k.messages[0].items[0].qty, 3);
+  assert.equal(k.messages[0].items[0].addedById, "u");
+  assert.equal(k.messages[0].seq, peerMessages[1].seq);
+});
+
+test("点菜单减到零只扣本地看到的份数，重试不多扣，非法增量和溢出不会写入", async (t) => {
+  const { send, messages, restart } = kitchen(t);
+  const state = cartStore({ role: "guest" }).useCart.getState;
+  state().applySnapshot(await send({ type: "pull" }));
+  state().setQty("1", 0);
+  assert.equal(state().qtyOf("1"), 0);
+  const [minus] = state().takeOutbox();
+  assert.equal(minus.type, "delta");
+  assert.equal(minus.delta, -1);
+  await send({ ...minus, opId: "other", delta: 2 });
+  state().applySnapshot(messages[0]);
+  assert.equal(state().qtyOf("1"), 2);
+  assert.equal((await send(minus)).ok, true);
+  state().applySnapshot(messages[0]);
+  assert.equal(state().qtyOf("1"), 2);
+  restart();
+  await send(minus);
+  assert.equal(messages[0].items[0].qty, 2);
+  for (const delta of [0, 0.5, "1", null, Number.MAX_SAFE_INTEGER]) {
+    assert.equal((await send({ ...minus, opId: "bad", delta })).code, "invalid");
+  }
+  assert.equal((await send({ type: "pull" })).items[0].qty, 2);
+  assert.equal((await send({ ...minus, opId: "empty", delta: -3 })).ok, true);
+  assert.deepEqual(messages[0].items, []);
+});
+
+test("旧版 set 与新增量按原顺序恢复，重连保留 ID，拒绝后按基线重算剩余增量", () => {
+  let config;
+  const { useCart } = cartStore({ role: "guest" }, (init, options) => { config = options; return init; });
+  const state = useCart.getState;
+  const legacy = { type: "set", dishId: "1", qty: 2, ts: 1 };
+  useCart.setState(config.merge({ inflight: [legacy] }, state()));
+  state().applySnapshot({ items: [line("1", 5)] });
+  state().add("1");
+  state().setQty("1", 2);
+  const stored = JSON.parse(JSON.stringify(config.partialize(state())));
+  useCart.setState(config.merge(stored, state()));
+  state().requeueInflight();
+  const ops = state().takeOutbox();
+  assert.deepEqual(ops, [...stored.inflight, ...stored.outbox]);
+  assert.deepEqual(ops.map((op) => op.type), ["set", "delta", "delta"]);
+  assert.deepEqual(ops.slice(1).map((op) => op.delta), [1, -1]);
+  assert.equal(new Set(ops.map((op) => op.opId)).size, 3);
+  assert.equal(state().qtyOf("1"), 2);
+  state().settleCart(ops[0].opId);
+  assert.equal(state().qtyOf("1"), 5);
+  state().settleCart(ops[2].opId);
+  assert.equal(state().qtyOf("1"), 6);
+  state().settleCart(ops[1].opId);
+  assert.equal(state().qtyOf("1"), 5);
+});
+
 test("勾选只写一批并广播实际订单差量，同号重发不反转后续取消", async (t) => {
   const { send, room, messages, marks, peer, DB } = kitchen(t);
   const before = await send({ type: "pull" });
   const reload = t.mock.method(room, "reload");
   const batch = t.mock.method(DB, "batch");
-  const buy = { type: "buy", reqId: "mark", mealIds: ["breakfast", "dinner", "breakfast"], name: "肉", done: true };
+  const buy = queuedBuy(before, "mark", ["breakfast", "dinner", "breakfast"], "肉");
   const ack = await send(buy);
   const delta = { type: "boughtDelta", seq: before.seq + 1, mealIds: ["breakfast"], name: "肉", done: true };
   assert.deepEqual(messages, [delta, { type: "ack", ok: true, reqId: "mark", seq: delta.seq }]);
@@ -328,7 +447,7 @@ test("勾选只写一批并广播实际订单差量，同号重发不反转后�
 test("同日休眠后差量序号连续，无变化的勾选只回执并去重", async (t) => {
   const { send, messages, marks, peer, restart } = kitchen(t);
   const before = await send({ type: "pull" });
-  const buy = { type: "buy", reqId: "same", mealIds: ["lunch", "dinner"], name: "盐", done: true };
+  const buy = queuedBuy(before, "same", ["lunch", "dinner"], "盐");
   assert.equal((await send(buy)).seq, before.seq);
   assert.equal(messages.length, 1);
   assert.equal(peer.send.mock.callCount(), 0);
@@ -346,7 +465,7 @@ test("同日休眠后差量序号连续，无变化的勾选只回执并去重",
 test("无效勾选与写入失败不发差量，同号重试仍可提交", async (t) => {
   const { send, marks, peer, DB } = kitchen(t);
   const before = await send({ type: "pull" });
-  const buy = { type: "buy", reqId: "mark", mealIds: ["breakfast"], name: "肉", done: true };
+  const buy = queuedBuy(before, "mark", ["breakfast"], "肉");
   assert.equal((await send({ ...buy, mealIds: ["missing"] })).code, "not_found");
   assert.equal((await send({ ...buy, name: "蛋" })).code, "invalid");
   t.mock.method(console, "error", () => {});
@@ -384,17 +503,159 @@ test("合单后刷新失败不给成功回执，同号重试先恢复快照，�
   assert.equal(messages[0].meals.find((m) => m.id === "lunch").items[0].qty, 2);
 });
 
-test("改份数只清理增量和不再需要的食材，减量仍保留勾选", async (t) => {
+test("等量换菜只清理加量的肉，盐少许总份数不变或减量时仍保留", async (t) => {
   const { send, marks } = kitchen(t);
   assert.equal((await send({ ...save, items: [line("1", 2), line("2")] })).ok, true);
-  assert.deepEqual(marks("lunch"), ["蛋"]);
+  assert.deepEqual(marks("lunch"), ["盐", "蛋"]);
   assert.equal((await send({ ...save, reqId: "edit", rev: 2, items: [line("1", 2)] })).ok, true);
+  assert.deepEqual(marks("lunch"), ["盐"]);
+});
+
+test("数字用量按单位累计，半勺两份可替代一勺，文字换数字或加量需重买", async (t) => {
+  const { send, marks } = kitchen(t);
+  assert.equal((await send({ ...save, items: [line("4")] })).ok, true);
+  assert.deepEqual(marks("lunch"), ["肉"]);
+  const snapshot = await send({ type: "pull" });
+  const job = queuedBuy(snapshot, "buy", ["lunch"], "盐");
+  assert.deepEqual(job.demand.lunch, { rev: 2, amounts: { "n:小勺": 1 } });
+  assert.equal((await send(job)).ok, true);
+  assert.equal((await send({ ...save, rev: 2, reqId: "same", items: [line("3", 2)] })).ok, true);
+  assert.deepEqual(marks("lunch"), ["盐", "肉"]);
+  assert.equal((await send({ ...save, rev: 3, reqId: "more", items: [line("3", 3)] })).ok, true);
   assert.deepEqual(marks("lunch"), []);
+  assert.equal((await send({ ...job, reqId: "stale" })).code, "conflict");
+  assert.deepEqual(marks("lunch"), []);
+});
+
+test("离线跨单勾选保留原始需求，一单加量后快照不再叠加，重连拒绝整次过期勾选", async (t) => {
+  const { send, marks, sql } = kitchen(t);
+  const ids = ["lunch", "dinner"];
+  const before = await send({ type: "pull" });
+  await send(queuedBuy(before, "undo", ids, "盐", false));
+  const store = cartStore({ role: "guest" });
+  const state = store.useCart.getState;
+  state().applySnapshot(await send({ type: "pull" }));
+  const { actions, sockets: [ws], sync } = syncClient(store);
+  actions.buy(ids, "盐", true);
+  const [old] = state().buyQueue;
+  assert.deepEqual(old.demand, {
+    lunch: { rev: 1, amounts: { "t:少许": 3 } },
+    dinner: { rev: 1, amounts: { "t:少许": 1 } },
+  });
+  assert.equal(state().bought.filter((m) => m.name === "盐").length, 2);
+  assert.equal((await send({ ...save, items: [line("1", 2), line("2", 2)] })).ok, true);
+  ws.open();
+  ws.receive(await send({ type: "pull" }));
+  assert.deepEqual(ws.ops, [old]);
+  assert.equal(state().bought.some((m) => m.name === "盐"), false);
+  const result = await send(ws.ops[0]);
+  assert.equal(result.code, "conflict");
+  ws.receive(result);
+  await Promise.resolve();
+  assert.deepEqual(state().buyQueue, []);
+  assert.equal(ws.sent.at(-1), "pull");
+  assert.equal(sql.prepare("SELECT 1 FROM op_seen WHERE op_id = ?").get(old.reqId), undefined);
+  assert.deepEqual(marks("lunch"), ["蛋"]);
+  assert.deepEqual(marks("dinner"), ["蛋"]);
+  sync.disconnect();
+});
+
+test("离线勾选遇到订单换菜或减量，仍可覆盖原单位需求时继续生效", async (t) => {
+  const { send, marks } = kitchen(t);
+  const before = await send({ type: "pull" });
+  const salt = queuedBuy(before, "salt", ["lunch"], "盐");
+  const egg = queuedBuy(before, "egg", ["lunch"], "蛋");
+  for (const job of [salt, egg]) await send({ ...job, reqId: `undo-${job.reqId}`, done: false });
+  await send({ ...save, items: [line("1", 2), line("2")] });
+  for (const job of [salt, egg]) assert.equal((await send(job)).ok, true);
+  assert.deepEqual(marks("lunch"), ["盐", "蛋"]);
+});
+
+test("旧版勾选只从同一份缓存恢复需求，缺少依据时不能套用以后收到的新版本", async (t) => {
+  const { send, marks } = kitchen(t);
+  const before = await send({ type: "pull" });
+  const job = { type: "buy", reqId: "old", mealIds: ["breakfast"], name: "肉", done: true };
+  let config;
+  const { useCart } = cartStore({ role: "guest" }, (init, options) => { config = options; return init; });
+  const restore = (data) => config.merge(data, useCart.getState());
+  const cached = restore({ meals: before.meals, buyQueue: [job] });
+  assert.deepEqual(cached.bought, [{ mealId: "breakfast", name: "肉" }]);
+  assert.deepEqual(cached.buyQueue[0].demand, { breakfast: { rev: 1, amounts: { "n:g": 200 } } });
+  const missing = restore({ buyQueue: [job] });
+  assert.deepEqual(missing.bought, []);
+  await send({ ...save, mealId: "breakfast", slot: 1, items: [line("1", 2)] }, "owner");
+  const after = await send({ type: "pull" });
+  for (const previous of [missing, cached]) {
+    const restored = restore({ ...config.partialize(previous), meals: after.meals });
+    assert.deepEqual(restored.buyQueue, previous.buyQueue);
+    assert.deepEqual(restored.bought, []);
+    assert.equal((await send(restored.buyQueue[0])).code, "conflict");
+  }
+  assert.equal((await send(job)).code, "conflict");
+  assert.deepEqual(marks("breakfast"), []);
+  assert.equal((await send(queuedBuy(after, "fresh", job.mealIds, job.name))).ok, true);
+  assert.deepEqual(marks("breakfast"), ["肉"]);
 });
 
 test("迁单合并清掉双方共享的旧勾选，保留各自独有且未加量的勾选", async (t) => {
   const { send, marks } = kitchen(t);
-  assert.equal((await send({ ...save, slot: 3, items: [line("1")] })).mealId, "dinner");
+  const mergeTarget = { id: "dinner", rev: 1 };
+  assert.equal((await send({ ...save, slot: 3, items: [line("1")], mergeTarget })).mealId, "dinner");
   assert.deepEqual(marks("lunch"), []);
   assert.deepEqual(marks("dinner"), ["肉", "蛋"]);
+});
+
+test("迁单要求目标编号及版本，旧快照、未预期的占位和消失的目标均不覆盖订单", async (t) => {
+  const { send, marks, sql } = kitchen(t);
+  const cart = await send({ type: "pull" });
+  const request = t.mock.fn((op) => send(op));
+  const { actions } = deleteCard(t, request, cart);
+  const move = { ...save, slot: 3, items: [line("1")] };
+  const dinner = { id: "dinner", rev: 1 };
+  assert.equal((await send(move)).code, "conflict");
+  assert.equal((await send({ ...move, mergeTarget: { id: "other", rev: 1 } })).code, "conflict");
+  assert.equal((await send({ ...move, mergeTarget: { id: "dinner" } })).code, "invalid");
+  assert.equal((await send({ ...move, reqId: "peer", mealId: "dinner", items: [line("2", 2)] })).ok, true);
+  const modified = await send({ type: "pull" });
+  const originalMarks = marks("lunch");
+  assert.equal((await actions.saveMeal(move)).code, "conflict");
+  assert.deepEqual(request.mock.calls[0].arguments[0].mergeTarget, dinner);
+  assert.deepEqual(await send({ type: "pull" }), modified);
+  assert.deepEqual(marks("lunch"), originalMarks);
+  assert.equal(sql.prepare("SELECT 1 FROM op_seen WHERE op_id = ?").get(move.reqId), undefined);
+  Object.assign(cart, modified);
+  assert.equal((await actions.saveMeal({ ...move, mergeTarget: dinner })).code, "conflict");
+  assert.equal((await actions.saveMeal({ ...move, mergeTarget: null })).code, "conflict");
+  assert.equal((await send({ ...move, slot: 4, mergeTarget: dinner })).code, "conflict");
+  const result = await actions.saveMeal(move);
+  assert.equal(result.mealId, "dinner");
+  const op = request.mock.calls.at(-1).arguments[0];
+  assert.deepEqual(op.mergeTarget, { id: "dinner", rev: 2 });
+  assert.deepEqual(await send(op), result);
+  const merged = await send({ type: "pull" });
+  assert.equal(merged.meals.find((m) => m.id === "dinner").rev, 3);
+  assert.equal(merged.meals.some((m) => m.id === "lunch"), false);
+});
+
+test("迁入空餐可保留原单，写入前目标版本突变时整批回滚", async (t) => {
+  const { send, marks, sql, DB } = kitchen(t);
+  t.mock.method(console, "error", () => {});
+  const before = await send({ type: "pull" });
+  const move = { ...save, slot: 3, items: [line("1")], mergeTarget: { id: "dinner", rev: 1 } };
+  const batch = DB.batch;
+  t.mock.method(DB, "batch", (statements) => {
+    sql.exec("UPDATE meal SET rev = rev + 1 WHERE id = 'dinner'");
+    return batch(statements);
+  }, { times: 1 });
+  assert.equal((await send(move)).ok, false);
+  assert.equal((await send(move)).code, "conflict");
+  assert.equal(sql.prepare("SELECT 1 FROM op_seen WHERE op_id = ?").get(move.reqId), undefined);
+  const after = await send({ type: "pull" });
+  assert.deepEqual(after.bought, before.bought);
+  assert.deepEqual(after.stats, before.stats);
+  assert.deepEqual(after.meals.find((m) => m.id === "lunch"), before.meals.find((m) => m.id === "lunch"));
+  const items = [line("1"), line("2", 2)];
+  assert.equal((await send({ ...save, reqId: "empty", slot: 4, items })).mealId, "lunch");
+  assert.equal((await send({ type: "pull" })).meals.find((m) => m.id === "lunch").slot, 4);
+  assert.deepEqual(marks("lunch"), ["盐", "肉", "蛋"]);
 });
