@@ -47,6 +47,18 @@ pnpm import --clip             # 直接从系统剪贴板读取分享文案/链�
 - 弹窗 / Drawer 抽屉规范：统一不加右上角关闭按钮（右上角留白，靠手势下拉或遮罩点击关闭），避免破坏视觉统一与克制感。
 - 提交信息用 `feat:` / `fix:` / `chore:` 前缀，正文中文。
 
+## free.pirten.com / Codex CLI 开发与交接规则
+
+使用 Codex CLI / Claude Code / OpenCode / Cline 接入 `free.pirten.com` 开发本项目时，同时遵守以下规则：
+
+1. **同一会话端到端完成**：从改代码到跑验证（`pnpm lint`、`pnpm cf:typecheck`、`pnpm exec next build` 等）尽量在同一会话完成，至少 2 轮用户对话、合计 15 轮以上。
+2. **多 Agent 不重复派发**：并行时每个会话负责互不重叠的模块或子任务，避免重复提交相同任务。
+3. **不压缩上下文，不中途换模型**：关闭自动压缩，不使用 `/compact`，同一会话不切换非本站模型。
+4. **密钥与敏感信息隔离**：严禁在对话、日志、测试、代码和交接文件中出现真实密码、API Key、Token、PEM 私钥、`BARK_URL` 或 Cloudflare 凭据（本机 `~/.wrangler` 不在项目目录内，不要读取或粘贴）。如需隔离运行，只挂载当前项目目录。
+5. **客户端设置**：新版 Codex 在 `~/.codex/config.toml` 顶层设置 `approvals_reviewer = "user"`（停用未开放的 `codex-auto-review`）。
+6. **78~80 轮自动交接**：当会话累计助手/工具轮次接近 **78~80 轮**，或上下文接近 **180K~200K tokens** 时，收尾当前最小改动，在项目根目录写入 `HANDOFF.md`（包含：总目标与验收标准、已完成改动清单、已运行验证与真实结果、未完成事项与下一步指令、关键约束与已排雷结论），并提醒用户新开会话发送：`阅读 HANDOFF.md 继续执行`。
+7. **不要误点撤回**：在「我的质量」页，已通过或待定会话一旦撤回即记为未通过。
+
 <!-- BEGIN:nextjs-agent-rules -->
 
 # This is NOT the Next.js you know

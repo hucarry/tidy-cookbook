@@ -46,6 +46,10 @@ tsconfig.tsbuildinfo
 # 域名本来就公开。CI 需要这个文件。真正的凭据在 ~/.wrangler，从不入库。
 /.wrangler/
 
+# 本地会话交接与临时账号种子文件（不入库）
+HANDOFF.md
+seed*.sql
+
 # 配图生成的原始 PNG（每张约 2MB，共 160MB+）。
 # 不入库：公开仓库每次 clone 都会拉走全部 LFS 对象，
 # GitHub 免费额度只有 1GB/月流量，几次 clone 就会耗尽并连累自己。
