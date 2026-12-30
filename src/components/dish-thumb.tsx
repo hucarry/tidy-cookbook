@@ -3,32 +3,44 @@
 import { useState } from "react";
 import Image from "next/image";
 import type { Dish, DishImages } from "@/data/types";
+import { useDishCoverUrl } from "@/lib/dish-cover-map";
 import { isDecoded, markDecoded } from "@/lib/images";
 import { subIcon } from "@/lib/icons";
 import { catTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 
-export function DishThumb({
-  dish,
-  className,
-  sizes = "112px",
-  priority,
-  variant = "thumb",
-}: {
+type DishThumbProps = {
   dish: Dish;
   className?: string;
   sizes?: string;
   priority?: boolean;
   variant?: keyof DishImages;
-}) {
+  coverUrl?: string;
+};
+
+export function DishThumb(props: DishThumbProps) {
+  const sharedCover = useDishCoverUrl(props.dish.id, props.variant ?? "thumb");
+  const coverUrl = props.coverUrl?.trim() || sharedCover;
+  // 换图或撤销封面时清除失败记录，之后可以重新选择同一张照片。
+  return <DishThumbContent key={coverUrl || props.dish.id} {...props} coverUrl={coverUrl} />;
+}
+
+function DishThumbContent({
+  dish,
+  className,
+  sizes = "112px",
+  priority,
+  variant = "thumb",
+  coverUrl,
+}: DishThumbProps) {
   const t = catTheme[dish.category];
   const Icon = subIcon[dish.sub];
-  const src = dish.images?.[variant];
-  // 加载、解码和失败状态都按实际 URL 区分，缩略图不会影响详情图。
-  const [errorSrc, setErrorSrc] = useState<string>();
+  // 封面和原图都失败时回落到分类图标，避免两个地址之间反复重试。
+  const [failed, setFailed] = useState<string[]>([]);
+  const src = [coverUrl, dish.images?.[variant]].find((url) => url && !failed.includes(url));
   const [loadedSrc, setLoadedSrc] = useState<string>();
 
-  if (src && errorSrc !== src) {
+  if (src) {
     const loaded = loadedSrc === src || isDecoded(src);
     return (
       <div className={cn("relative overflow-hidden bg-paper-2", className)}>
@@ -44,6 +56,7 @@ export function DishThumb({
           </div>
         )}
         <Image
+          key={src}
           src={src}
           alt={dish.name}
           fill
@@ -53,7 +66,7 @@ export function DishThumb({
             markDecoded(src);
             setLoadedSrc(src);
           }}
-          onError={() => setErrorSrc(src)}
+          onError={() => setFailed([...failed, src])}
           className={cn(
             "object-cover transition-opacity duration-300",
             loaded ? "opacity-100" : "opacity-0",
