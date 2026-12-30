@@ -197,7 +197,9 @@ export default {
         if (!ids.length) return json({ reviews: [] });
         const marks = ids.map(() => "?").join(",");
         const rows = await env.DB.prepare(
-          `SELECT ${REVIEW_COLS} FROM meal_review r WHERE r.kitchen_id = ? AND r.meal_id IN (${marks})`,
+          `SELECT ${REVIEW_COLS}
+             FROM meal_review r JOIN meal m ON m.id = r.meal_id AND m.kitchen_id = r.kitchen_id
+            WHERE r.kitchen_id = ? AND r.meal_id IN (${marks})`,
         )
           .bind(user.kitchenId, ...ids)
           .all<ReviewRow>();
@@ -469,8 +471,10 @@ async function getCookingHeatmap(db: D1Database, kitchenId: string, from: string
 async function getDishRatings(db: D1Database, kitchenId: string) {
   const res = await db
     .prepare(
-      `SELECT dish_ratings AS d FROM meal_review
-        WHERE kitchen_id = ? AND dish_ratings IS NOT NULL AND dish_ratings != '{}'`,
+      `SELECT r.dish_ratings AS d
+         FROM meal_review r
+         JOIN meal m ON m.id = r.meal_id AND m.kitchen_id = r.kitchen_id
+        WHERE r.kitchen_id = ? AND r.dish_ratings IS NOT NULL AND r.dish_ratings != '{}'`,
     )
     .bind(kitchenId)
     .all<{ d: string }>();
