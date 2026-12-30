@@ -18,13 +18,13 @@ async function draft({ send, messages }, args = {}) {
   return messages[0].planSlots.find((p) => p.date === op.date && p.slot === op.slot);
 }
 
-test("v3 连接只能收到刷新提示，休眠遗留的旧连接也不接收 v4 广播", async (t) => {
+test("v4 连接只能收到刷新提示，休眠遗留的旧连接也不接收 v5 广播", async (t) => {
   const k = kitchen(t);
-  assert.equal(PROTOCOL_VERSION, 4);
+  assert.equal(PROTOCOL_VERSION, 5);
   assert.deepEqual(await k.send(pull, "owner", 3), { type: "reload" });
-  assert.deepEqual(await k.send(create, "guest", 3), { type: "reload" });
+  assert.deepEqual(await k.send(create, "guest", 4), { type: "reload" });
   assert.deepEqual((await k.send(pull)).planSlots, []);
-  k.peer.deserializeAttachment = () => ({ v: 3 });
+  k.peer.deserializeAttachment = () => ({ v: 4 });
   await draft(k);
   assert.deepEqual(JSON.parse(k.peer.send.mock.calls[0].arguments[0]), { type: "reload" });
 });
@@ -306,7 +306,7 @@ test("本地旧缓存补空计划并保留待发勾选，新快照的计划可�
   const current = useCart.getState();
   const previous = config.merge({ buyQueue }, current);
   assert.deepEqual(previous.planSlots, []);
-  assert.deepEqual(previous.buyQueue, buyQueue);
+  assert.deepEqual(previous.buyQueue, [{ ...buyQueue[0], demand: {} }]);
   const planSlots = [{ id: "p", rev: 1, date, slot: 4, items: [line("2")] }];
   const saved = config.partialize({ ...previous, planSlots });
   assert.deepEqual(config.merge(saved, current).planSlots, planSlots);
@@ -320,7 +320,7 @@ test("前端动作只在线发送，重连沿用 reqId，快照补齐才能确�
   const args = { reqId: "new", date, slot: 4, rev: 0, items: [line("1", 2)] };
   assert.equal((await savePlanSlot(args)).ok, false);
   assert.deepEqual(state().planSlots, []);
-  assert.match(sockets[0].url, /\?v=4$/);
+  assert.ok(sockets[0].url.endsWith(`?v=${PROTOCOL_VERSION}`));
   sockets[0].open();
   const pending = savePlanSlot(args);
   assert.equal(savePlanSlot(args), pending);

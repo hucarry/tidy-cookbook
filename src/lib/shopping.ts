@@ -1,6 +1,6 @@
 import { dishById } from "../data/dishes";
 import type { Dish, IngredientGroup } from "../data/types";
-import type { BoughtMark, Meal, MealItem } from "./protocol";
+import { coversDemand, mealDemand, parseAmount, type BoughtMark, type Meal, type MealItem } from "./protocol";
 
 export type ShopItem = {
   name: string;
@@ -14,15 +14,6 @@ export type MealShopItem = ShopItem & { mealIds: string[] };
 type ShoppingRow = { dish: Dish; qty: number; mealId?: string };
 
 const GROUP_ORDER: IngredientGroup["group"][] = ["主料", "辅料", "调料"];
-
-/** "半小勺" → [0.5, "小勺"]；"适量" → null。「各」随单位保留，避免与总量混加。 */
-function parseAmount(raw: string): [number, string] | null {
-  const m = raw.match(/^(各?)(半|[\d.]+)\s*(.*)$/);
-  if (!m) return null;
-  const [, prefix, amount, unit] = m;
-  const n = amount === "半" ? 0.5 : Number(amount);
-  return Number.isFinite(n) ? [n, prefix + unit.trim()] : null;
-}
 
 function formatAmount(n: number, key: string) {
   const prefix = key.startsWith("各") ? "各" : "";
@@ -52,7 +43,7 @@ function mealRows(items: readonly MealItem[], mealId?: string): ShoppingRow[] {
 
 /**
  * 把所有待吃订单的食材合并成一张买菜清单（订单类的 buildShoppingList）。
- * 食材名取自 dishes.ts 的 parseIngredients，与 worker/kitchen-do.ts 的 DISH_INGREDIENTS 同一规则，
+ * 食材名取自 dishes.ts 的 parseIngredients，与 worker/kitchen-do.ts 同一规则，
  * 所以这里的 (mealId, name) 与服务端 shopping_done 的键一致。
  */
 export function buildMealShoppingList(
@@ -63,14 +54,10 @@ export function buildMealShoppingList(
 
 /** 对比同一订单改动前后的需求。任一单位用量或文字用量的份数增加，旧勾选就不足以覆盖。 */
 export function increasedIngredientNames(before: readonly MealItem[], after: readonly MealItem[]): Set<string> {
-  const previous = accumulate(mealRows(before));
+  const previous = mealDemand(before, dishById);
   const increased = new Set<string>();
-  const grew = (old: Map<string, number>, next: Map<string, number>) =>
-    [...next].some(([key, qty]) => qty > (old.get(key) ?? 0));
-
-  for (const [name, next] of accumulate(mealRows(after))) {
-    const old = previous.get(name);
-    if (!old || grew(old.nums, next.nums) || grew(old.texts, next.texts)) increased.add(name);
+  for (const [name, next] of mealDemand(after, dishById)) {
+    if (!coversDemand(previous.get(name), next)) increased.add(name);
   }
   return increased;
 }
@@ -89,7 +76,7 @@ function accumulate(rows: ShoppingRow[]) {
       group: IngredientGroup["group"];
       name: string;
       nums: Map<string, number>;
-      texts: Map<string, number>;
+      texts: Set<string>;
       from: Set<string>;
       mealIds: Set<string>;
     }
@@ -105,7 +92,7 @@ function accumulate(rows: ShoppingRow[]) {
             group: g.group,
             name: it.name,
             nums: new Map(),
-            texts: new Map(),
+            texts: new Set(),
             from: new Set(),
             mealIds: new Set(),
           };
@@ -116,11 +103,14 @@ function accumulate(rows: ShoppingRow[]) {
         e.from.add(dish.name);
         if (mealId) e.mealIds.add(mealId);
 
-        // 文字用量按份计数以判断加量，展示时只保留一份原文。
+        // 清单展示只保留一份原文，勾选时的文字份数由 mealDemand 计算。
         const parsed = parseAmount(it.amount);
-        const totals = parsed ? e.nums : e.texts;
-        const [amount, unit] = parsed ?? [1, it.amount];
-        totals.set(unit, (totals.get(unit) ?? 0) + amount * qty);
+        if (parsed) {
+          const [amount, unit] = parsed;
+          e.nums.set(unit, (e.nums.get(unit) ?? 0) + amount * qty);
+        } else {
+          e.texts.add(it.amount);
+        }
       }
     }
   }
@@ -132,7 +122,7 @@ function build(rows: ShoppingRow[]): { group: IngredientGroup["group"]; items: M
   const out = GROUP_ORDER.map((group) => ({ group, items: [] as MealShopItem[] }));
   for (const e of accumulate(rows).values()) {
     const parts = [...e.nums].map(([unit, n]) => formatAmount(n, unit));
-    for (const text of e.texts.keys()) if (text) parts.push(text);
+    for (const text of e.texts) if (text) parts.push(text);
     out
       .find((o) => o.group === e.group)!
       .items.push({

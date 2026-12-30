@@ -181,8 +181,8 @@ export function connect() {
       return;
     }
     settle(msg.reqId, { ok: msg.ok, reason: msg.reason, code: msg.code, mealId: msg.mealId });
-    // 未明确拒绝的请求可能已写入，只是服务端刷新失败。
-    if (!msg.ok && !msg.code) pull();
+    // 版本冲突时补齐订单和勾选。未明确拒绝的请求也可能已写入，只是服务端刷新失败。
+    if (!msg.ok && (!msg.code || msg.code === "conflict")) pull();
   }
 
   sock.onopen = () => {
@@ -214,7 +214,11 @@ export function connect() {
     if (msg.type === "snapshot" || msg.type === "boughtDelta") {
       if (!Number.isSafeInteger(msg.seq) || msg.seq < seq) return;
       if (msg.type === "snapshot") pulling = false;
-      if (msg.seq === seq) return;
+      if (msg.seq === seq) {
+        // 丢回执后重发，服务端可能返回同一份快照并注明已包含哪个增量。
+        if (msg.type === "snapshot" && msg.cartOpId) st.settleCart(msg.cartOpId);
+        return;
+      }
       if (msg.type === "snapshot") {
         try {
           sessionStorage.removeItem(RELOAD_FLAG);

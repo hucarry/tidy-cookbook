@@ -2,13 +2,20 @@
  * 点菜单 / 历史订单 实时同步协议。Worker（worker/kitchen-do.ts）和前端（src/lib/sync.ts）共用。
  * 改这里就是改协议，两端要一起改，并把 PROTOCOL_VERSION 加一。
  */
+import type { IngredientGroup } from "../data/types";
 import type { Slot } from "./meal-time";
 
 /**
  * 客户端连接 /api/sync 时带 ?v=；服务端发现低于此版本时，对 v>=2 的页面回 { type: "reload" }（自动刷新一次），
  * 更早的页面回 denied 提示手动刷新
  */
-export const PROTOCOL_VERSION = 4;
+export const PROTOCOL_VERSION = 5;
+
+export function newOpId(): string {
+  // 局域网 HTTP 可能没有 randomUUID。
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
 
 /** 点菜单里的一行 */
 export type CartItem = {
@@ -71,6 +78,63 @@ export type PlanSlot = {
 /** 买菜勾选：某张订单的某个食材已买 */
 export type BoughtMark = { mealId: string; name: string };
 
+/** 每种计量单位单独累计。文字用量（含未写用量）按原文计份，不能与数字单位混加。 */
+export type IngredientDemand = Record<string, number>;
+export type BuyDemand = Record<string, { rev: number; amounts: IngredientDemand }>;
+type IngredientTable = ReadonlyMap<string, { ingredients: IngredientGroup[] }>;
+
+/** "半小勺" → [0.5, "小勺"]；"适量" → null。「各」随单位保留。 */
+export function parseAmount(raw: string): [number, string] | null {
+  const m = raw.match(/^(各?)(半|[\d.]+)\s*(.*)$/);
+  if (!m) return null;
+  const [, prefix, amount, unit] = m;
+  const n = amount === "半" ? 0.5 : Number(amount);
+  return Number.isFinite(n) ? [n, prefix + unit.trim()] : null;
+}
+
+/** 两端共用。Worker 只传食材表，不需要加载前端的拼音、配图等数据。 */
+export function mealDemand(items: readonly MealItem[], dishes: IngredientTable): Map<string, IngredientDemand> {
+  const result = new Map<string, IngredientDemand>();
+  for (const { dishId, qty } of items) {
+    for (const group of dishes.get(dishId)?.ingredients ?? []) {
+      for (const { name, amount } of group.items) {
+        const totals = result.get(name) ?? {};
+        const parsed = parseAmount(amount);
+        const key = parsed ? `n:${parsed[1]}` : `t:${amount}`;
+        totals[key] = (totals[key] ?? 0) + (parsed?.[0] ?? 1) * qty;
+        result.set(name, totals);
+      }
+    }
+  }
+  return result;
+}
+
+/** 快照明细不可变，整组勾选复用同一份汇总。快照被替换后缓存可随之回收。 */
+export function createDemandLookup(dishes: IngredientTable) {
+  const cache = new WeakMap<readonly MealItem[], Map<string, IngredientDemand>>();
+  return (items: readonly MealItem[]) => {
+    let demand = cache.get(items);
+    if (!demand) {
+      demand = mealDemand(items, dishes);
+      cache.set(items, demand);
+    }
+    return demand;
+  };
+}
+
+/** 同展示精度比较，换菜、换序或减量后原勾选仍可能足够。 */
+export function coversDemand(before: IngredientDemand | undefined, after: IngredientDemand): boolean {
+  return !!before && Object.entries(after).every(([unit, qty]) => {
+    const old = before[unit];
+    return Number.isFinite(old) && Number(old.toFixed(10)) >= Number(qty.toFixed(10));
+  });
+}
+
+export function matchesBuyDemand(seen: BuyDemand[string] | undefined, rev: number, amounts: IngredientDemand): boolean {
+  return !!seen && Number.isSafeInteger(seen.rev) && seen.rev >= 0 && seen.rev <= rev
+    && coversDemand(seen.amounts, amounts);
+}
+
 /** 一次勾选实际涉及的订单。服务端、差量接收方和乐观更新共用同一套合并规则。 */
 export type BoughtChange = { mealIds: string[]; name: string; done: boolean };
 
@@ -85,6 +149,8 @@ export function applyBoughtChange(marks: BoughtMark[], change: BoughtChange): Bo
 export type Snapshot = {
   /** 厨房内单调递增的状态序号，快照和勾选差量共用。重复拉取同一状态不递增。 */
   seq: number;
+  /** 仅发给增减份数的发起方。此快照已包含该操作，不能再叠加一次。 */
+  cartOpId?: string;
   /** 服务端认定的餐饮日（凌晨 4 点切日），前端一律以此为「今天」 */
   today: string;
   /** 点菜单 */
@@ -99,6 +165,7 @@ export type Snapshot = {
   stats: Record<string, number>;
 };
 
+/** 绝对值操作用于单道移除、本地回放和兼容旧队列。 */
 export type CartAction =
   | { type: "set"; dishId: string; qty: number; ts: number }
   | { type: "removeMany"; dishIds: string[]; ts: number }
@@ -106,6 +173,8 @@ export type CartAction =
 
 /** 入队时分配 opId，离线持久化和重发均使用原 ID。 */
 export type CartOp = CartAction & { opId: string };
+export type CartDelta = { type: "delta"; opId: string; dishId: string; delta: number; ts: number };
+export type CartMutation = CartOp | CartDelta;
 
 /**
  * 订单及勾选请求：在线发出，带 reqId，服务端回 ack。
@@ -123,6 +192,8 @@ export type RequestOp =
       reqId: string;
       mealId: string;
       rev: number;
+      /** 迁入已有订单须指定所见的目标及版本，未指定表示目标餐应为空。 */
+      mergeTarget?: Pick<Meal, "id" | "rev">;
       date: string;
       slot: Slot;
       items: { dishId: string; qty: number }[];
@@ -147,9 +218,9 @@ export type RequestOp =
       mergeTarget?: Pick<Meal, "id" | "rev">;
     }
   /** 勾选 / 取消勾选买菜清单里的一项（合并后的食材可能涉及多张订单） */
-  | ({ type: "buy"; reqId: string } & BoughtChange);
+  | ({ type: "buy"; reqId: string; demand: BuyDemand } & BoughtChange);
 
-export type ClientMessage = CartOp | RequestOp | { type: "pull" };
+export type ClientMessage = CartMutation | RequestOp | { type: "pull" };
 
 /** occupied、expired 表示跳过该餐，草稿原样保留。 */
 export type RequestError = "conflict" | "forbidden" | "invalid" | "not_found" | "occupied" | "expired";

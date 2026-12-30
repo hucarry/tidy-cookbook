@@ -8,19 +8,13 @@
 import { toast } from "sonner";
 import { useHistory } from "./history-store";
 import type { Slot } from "./meal-time";
-import type { Meal } from "./protocol";
+import { newOpId, type Meal } from "./protocol";
 import { useCart } from "./store";
 import { getSyncStatus, onSyncStatus, request, type Ack } from "./sync";
 
 type Lines = { dishId: string; qty: number }[];
 
-export function newReqId(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
-  }
-  // 非安全上下文（http 局域网调试）没有 randomUUID
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-}
+export const newReqId = newOpId;
 
 /** 涉及的日期早于今天（已吃订单有变动）时，历史页的缓存要重拉 */
 function refreshIfPast(...dates: (string | undefined)[]) {
@@ -40,6 +34,24 @@ export async function placeOrder(p: {
   return ack;
 }
 
+type MergeTarget = Pick<Meal, "id" | "rev">;
+
+/** 只从保存时本地可见的订单取版本。旧数据同餐有多单时，与服务端一样取最早一单。 */
+function visibleMergeTarget(mealId: string, date: string, slot: Slot): MergeTarget | undefined {
+  const { meals, today } = useCart.getState();
+  const candidates = date < today ? historyMeals() : meals;
+  if (candidates.some((m) => m.id === mealId && m.mealDate === date && m.slot === slot)) return;
+  const target = candidates
+    .filter((m) => m.id !== mealId && m.mealDate === date && m.slot === slot)
+    .sort((a, b) => a.orderedAt - b.orderedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))[0];
+  if (target) return { id: target.id, rev: target.rev };
+}
+
+function historyMeals() {
+  const { cache } = useHistory.getState();
+  return [...cache.all.meals, ...cache["7d"].meals];
+}
+
 /**
  * 保存订单（整单覆盖）。
  * fromDate：编辑前订单原来的日期。改的是已吃订单、或把订单从过去挪走时，历史页也要刷新。
@@ -52,15 +64,19 @@ export async function saveMeal(p: {
   slot: Slot;
   items: Lines;
   fromDate?: string;
+  /** 调用方已锁定目标时直接沿用，null 表示确认时目标餐为空。 */
+  mergeTarget?: MergeTarget | null;
 }): Promise<Ack> {
-  const { fromDate, ...op } = p;
-  const ack = await request({ type: "saveMeal", ...op });
+  const { fromDate, mergeTarget, ...op } = p;
+  const target = mergeTarget === undefined && p.items.length
+    ? visibleMergeTarget(p.mealId, p.date, p.slot) : mergeTarget;
+  const ack = await request({ type: "saveMeal", ...op, ...(target && { mergeTarget: target }) });
   if (!p.items.length && p.date < useCart.getState().today) {
     // 历史订单不在实时快照里。确认删除后再移除，冲突或结果不明则重拉。
     const history = useHistory.getState();
     if (ack.ok || ack.code === "not_found") history.removeFromCache(p.mealId);
     else if (ack.code === "conflict" || !ack.code) void history.invalidateAll();
-  } else if (ack.ok) {
+  } else if (ack.ok || ack.code === "conflict") {
     refreshIfPast(p.date, fromDate);
   }
   return ack;

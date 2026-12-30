@@ -9,6 +9,14 @@ import * as mealTime from "../src/lib/meal-time.ts";
 import * as protocol from "../src/lib/protocol.ts";
 import * as consistency from "../worker/order-consistency.ts";
 
+const RAW = [
+  [1, "甲", null, null, null, null, "主|肉 200g;盐 少许"],
+  [2, "乙", null, null, null, null, "主|蛋 2个;盐 少许"],
+  [3, "丙", null, null, null, null, "主|肉 100g;盐 半小勺"],
+  [4, "丁", null, null, null, null, "主|肉 200g;盐 1小勺"],
+];
+const dishById = new Map(RAW.map((r) => [String(r[0]), { ingredients: ingredients.parseIngredients(r[6]) }]));
+
 // 运行真实的 TS 处理函数，只注入浏览器 / Worker 环境和测试数据。
 export function load(file, imports, globals = {}) {
   const source = readFileSync(new URL(file, import.meta.url), "utf8");
@@ -28,7 +36,7 @@ export function cartStore(me, persist = (init) => init) {
     zustand, "zustand/middleware": { persist },
     "./auth-store": { useAuth: { getState: () => ({ me }) }, canDelete: (user) => user.role === "owner" },
     "./meal-time": mealTime, "./cart-sync": cartSync, "./protocol": protocol,
-    "@/data/dishes": { normalizeDishId: String },
+    "@/data/dishes": { normalizeDishId: String, dishById },
   });
 }
 
@@ -56,9 +64,11 @@ export function syncClient(store) {
   const sync = load("../src/lib/sync.ts", {
     "./auth-store": { getToken: () => null }, "./protocol": protocol, "./store": store,
   }, globals);
-  load("../src/lib/meal-actions.ts", { "./sync": sync, "./store": store }, globals);
+  const actions = load("../src/lib/meal-actions.ts", {
+    "./sync": sync, "./store": store, "./protocol": protocol, sonner: { toast() {} },
+  }, globals);
   sync.connect();
-  return { sync, sockets };
+  return { sync, sockets, actions };
 }
 
 const auth = { normalizeName: (name) => name ?? null };
@@ -67,10 +77,7 @@ const { KitchenDO } = load("../worker/kitchen-do.ts", {
   "./meals": load("../worker/meals.ts", { "./auth": auth }),
   "./order-consistency": consistency,
   "../src/data/ingredients": ingredients,
-  "../src/data/raw": { RAW: [
-    [1, "甲", null, null, null, null, "主|肉 200g;盐 少许"],
-    [2, "乙", null, null, null, null, "主|蛋 2个;盐 少许"],
-  ] },
+  "../src/data/raw": { RAW },
   "../src/lib/meal-time": mealTime,
   "../src/lib/protocol": protocol,
 }, { WebSocketRequestResponsePair: class {} });
