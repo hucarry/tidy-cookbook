@@ -16,6 +16,7 @@ import { useGuard } from "@/lib/use-guard";
 import { openCustomOrder } from "./custom-option-drawer";
 import { customLabel } from "./dish-action";
 import { DishThumb } from "./dish-thumb";
+import { PlanDishButton } from "./meal-picker";
 
 export function DishSheet() {
   const dishId = useDishSheet((s) => s.dishId);
@@ -202,8 +203,8 @@ export function DishSheet() {
                 className="shrink-0 border-t border-line bg-paper/95 px-5 py-3 backdrop-blur"
                 style={{ paddingBottom: "calc(0.75rem + env(safe-area-inset-bottom))" }}
               >
-                <div className="flex items-center gap-3">
-                  <div className="flex items-center gap-3 rounded-full border border-line-2 bg-card px-3 py-2">
+                <div className="flex items-center gap-2">
+                  <div className="flex shrink-0 items-center gap-2 rounded-full border border-line-2 bg-card px-2 py-2 min-[380px]:gap-3 min-[380px]:px-3">
                     <button
                       type="button"
                       aria-label="减少"
@@ -228,6 +229,7 @@ export function DishSheet() {
                       <Plus size={15} weight="bold" />
                     </button>
                   </div>
+                  <PlanDishButton dish={dish} qty={n} closeDetail={closeSheet} />
                   {isCustomizable ? (
                     <button
                       type="button"
@@ -235,7 +237,7 @@ export function DishSheet() {
                         closeSheet();
                         openCustomOrder(dish.id, n);
                       }}
-                      className="flex flex-1 items-center justify-center gap-1.5 rounded-full bg-accent py-3 text-[14px] font-medium tracking-wide text-white transition active:scale-[0.98]"
+                      className="flex h-12 flex-1 items-center justify-center gap-1.5 rounded-full bg-accent text-[14px] font-medium whitespace-nowrap text-white transition active:scale-[0.98]"
                     >
                       <SlidersHorizontal size={16} weight="bold" />
                       <span>{customLabel(dish)}</span>
@@ -244,7 +246,7 @@ export function DishSheet() {
                     <button
                       type="button"
                       onClick={addToCart}
-                      className="flex-1 rounded-full bg-accent py-3 text-[14px] tracking-wide text-white transition active:scale-[0.98]"
+                      className="h-12 flex-1 rounded-full bg-accent text-[14px] whitespace-nowrap text-white transition active:scale-[0.98]"
                     >
                       加入点菜单
                     </button>

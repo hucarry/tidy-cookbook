@@ -4,8 +4,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import Image from "next/image";
 import { AnimatePresence, animate, motion, useMotionValue, useTransform, type MotionValue } from "motion/react";
-import { ArrowsClockwise, Plus, Trophy } from "@phosphor-icons/react";
+import { ArrowsClockwise, Plus, SlidersHorizontal, Trophy } from "@phosphor-icons/react";
 import { toast } from "sonner";
+import { CUSTOM_CONFIGS } from "@/data/custom-options";
 import { categories, dishes } from "@/data/dishes";
 import type { CategoryId, Dish } from "@/data/types";
 import { catTheme, NON_MEAL, spicyLabel } from "@/lib/theme";
@@ -16,8 +17,11 @@ import { useGuard } from "@/lib/use-guard";
 import { useTabs } from "@/lib/tab-store";
 import { useDishSheet } from "@/lib/ui-store";
 import { cn, haptic } from "@/lib/utils";
+import { openCustomOrder } from "./custom-option-drawer";
+import { customLabel } from "./dish-action";
 import { DishThumb } from "./dish-thumb";
 import { Leaderboard } from "./leaderboard";
+import { PlanDishButton } from "./meal-picker";
 import { RatingBadge } from "./rating-badge";
 
 type Filter = "all" | CategoryId;
@@ -27,10 +31,11 @@ const FILTERS: { id: Filter; name: string }[] = [
   ...categories.map((c) => ({ id: c.id as Filter, name: c.name })),
 ];
 
-type CardItem = { id: string; seq: number; dish: Dish };
+type CardItem = { seq: number; dish: Dish };
 
 const PEEK = 14;
 const FULL_DRAG = 140;
+const RECENT_LIMIT = 10;
 const HINT_KEY = "tc-swipe-hint";
 
 /** 「全部」只抽正餐：早餐、饮品、偷个懒要单独筛选才出现 */
@@ -40,10 +45,15 @@ function poolOf(f: Filter): Dish[] {
   return f === "all" ? MEAL_DISHES : dishes.filter((d) => d.category === f);
 }
 
-function pickRandomDishes(pool: Dish[], count: number): Dish[] {
-  if (pool.length === 0) return [];
-  const shuffled = [...pool].sort(() => 0.5 - Math.random());
-  return shuffled.slice(0, Math.min(count, pool.length));
+function pickRandomDishes(pool: Dish[]): Dish[] {
+  const remaining = [...pool];
+  const picked: Dish[] = [];
+  while (remaining.length && picked.length < 3) {
+    const [dish] = remaining.splice(Math.floor(Math.random() * remaining.length), 1);
+    if (dish.images) void preloadImage(dish.images.card);
+    picked.push(dish);
+  }
+  return picked;
 }
 
 /** 一张菜品卡的正面：大图 + 名字 / 描述 / 评分 · 已售 · 辣度（高屏再多一行主料） */
@@ -233,8 +243,12 @@ function StackedCard({
 export function DrawView() {
   const [filter, setFilter] = useState<Filter>("all");
   const [exitDir, setExitDir] = useState<number>(1);
-  const historyRef = useRef<string[]>([]);
-  const idSeqRef = useRef(1);
+  const [cards, setCards] = useState<CardItem[]>(() =>
+    pickRandomDishes(MEAL_DISHES).map((dish, seq) => ({ dish, seq })),
+  );
+  // 首屏及切换分类后预先抽出的牌，同样计入最近 10 道。
+  const historyRef = useRef(cards.map((c) => c.dish.id));
+  const nextSeqRef = useRef(cards.length);
   const isAnimatingRef = useRef(false);
 
   const add = useCart((s) => s.add);
@@ -255,29 +269,16 @@ export function DrawView() {
     [filter],
   );
 
-  const pickNextDish = useCallback(
-    (customPool?: Dish[]) => {
-      const p = customPool ?? pool;
-      const recent = historyRef.current.slice(-Math.min(10, Math.max(1, p.length - 1)));
-      const candidates = p.filter((d) => !recent.includes(d.id));
-      const from = candidates.length > 0 ? candidates : p;
-      const next = from[Math.floor(Math.random() * from.length)];
-      historyRef.current.push(next.id);
-      if (next.images) void preloadImage(next.images.card);
-      return next;
-    },
-    [pool],
-  );
+  const pickNextDish = useCallback(() => {
+    const recent = historyRef.current.slice(-Math.max(1, pool.length - 1));
+    const candidates = pool.filter((d) => !recent.includes(d.id));
+    const from = candidates.length > 0 ? candidates : pool;
+    const next = from[Math.floor(Math.random() * from.length)];
+    historyRef.current = [...recent, next.id].slice(-RECENT_LIMIT);
+    if (next.images) void preloadImage(next.images.card);
+    return next;
+  }, [pool]);
 
-  const [cards, setCards] = useState<CardItem[]>(() => {
-    const picked = pickRandomDishes(MEAL_DISHES, 3);
-    for (const d of picked) {
-      if (d.images) void preloadImage(d.images.card);
-    }
-    return picked.map((d, i) => ({ id: `init-${d.id}-${i + 1}`, seq: i, dish: d }));
-  });
-
-  const nextSeqRef = useRef(3);
   const pos = useMotionValue(0);
   // 卡片实际高度 = 舞台高度 − 顶部给后牌露边留的位置；窗口变化时跟着更新
   const cardH = useMotionValue(500);
@@ -322,26 +323,14 @@ export function DrawView() {
     haptic(6);
     setFilter(fId);
 
-    const newPool = poolOf(fId);
-    historyRef.current = [];
-
-    const picked = pickRandomDishes(newPool, 3);
-    for (const d of picked) {
-      if (d.images) void preloadImage(d.images.card);
-    }
-
-    setCards(
-      picked.map((d) => ({
-        id: `f-${d.id}-${idSeqRef.current++}`,
-        seq: nextSeqRef.current++,
-        dish: d,
-      })),
-    );
+    const picked = pickRandomDishes(poolOf(fId));
+    historyRef.current = picked.map((d) => d.id);
+    setCards(picked.map((dish) => ({ dish, seq: nextSeqRef.current++ })));
   };
 
   const handleSwipe = useCallback(
     (dir: "left" | "right") => {
-      if (isAnimatingRef.current) return;
+      if (isAnimatingRef.current || !pool.length) return;
       isAnimatingRef.current = true;
       setTimeout(() => {
         isAnimatingRef.current = false;
@@ -350,19 +339,21 @@ export function DrawView() {
       haptic(15);
       setExitDir(dir === "left" ? -1 : 1);
 
-      const nextDish = pickNextDish();
-      setCards((prev) => [
-        ...prev.slice(1),
-        { id: `queue-${nextDish.id}-${idSeqRef.current++}`, seq: nextSeqRef.current++, dish: nextDish },
-      ]);
+      const next = { dish: pickNextDish(), seq: nextSeqRef.current++ };
+      setCards((prev) => [...prev.slice(1), next]);
     },
-    [pickNextDish],
+    [pickNextDish, pool],
   );
 
   const topCard = cards[0];
+  const customizable = topCard && CUSTOM_CONFIGS[topCard.dish.id];
 
   const onAdd = useGuard(() => {
     if (!topCard) return;
+    if (customizable) {
+      openCustomOrder(topCard.dish.id, 1);
+      return;
+    }
     haptic(25);
     add(topCard.dish.id);
     toast(`已加入 · ${topCard.dish.name}`);
@@ -425,7 +416,7 @@ export function DrawView() {
           <AnimatePresence initial={false} custom={exitDir}>
             {cards.slice(0, 3).map((c, idx) => (
               <StackedCard
-                key={c.id}
+                key={c.seq}
                 card={c}
                 index={idx}
                 pos={pos}
@@ -441,22 +432,34 @@ export function DrawView() {
         </div>
       </div>
 
-      <div className="sticky bottom-[calc(3.5rem+env(safe-area-inset-bottom))] flex gap-2.5 pb-3">
+      <div className="sticky bottom-[calc(3.5rem+env(safe-area-inset-bottom))] flex items-center gap-2 pb-3">
         <button
           type="button"
           onClick={() => handleSwipe("right")}
-          className="flex flex-1 items-center justify-center gap-2 rounded-full border border-line bg-card py-3.5 text-[14px] font-medium tracking-wide text-ink shadow-sm transition active:scale-[0.98]"
+          disabled={!topCard}
+          className="flex h-12 flex-1 items-center justify-center gap-1.5 rounded-full border border-line bg-card text-[14px] font-medium whitespace-nowrap text-ink shadow-sm transition active:scale-[0.98]"
         >
-          <ArrowsClockwise size={16} weight="bold" />
+          <ArrowsClockwise size={16} weight="bold" className="hidden min-[360px]:block" />
           换一道
         </button>
+        {topCard && <PlanDishButton dish={topCard.dish} />}
         <button
           type="button"
           onClick={onAdd}
-          className="flex flex-1 items-center justify-center gap-2 rounded-full bg-accent py-3.5 text-[14px] font-medium tracking-wide text-white shadow-sm transition active:scale-[0.98]"
+          disabled={!topCard}
+          className="flex h-12 flex-[1.3] items-center justify-center gap-1.5 rounded-full bg-accent text-[14px] font-medium whitespace-nowrap text-white shadow-sm transition active:scale-[0.98]"
         >
-          <Plus size={16} weight="bold" />
-          加入点菜单
+          {customizable ? (
+            <>
+              <SlidersHorizontal size={16} weight="bold" />
+              {customLabel(topCard.dish)}
+            </>
+          ) : (
+            <>
+              <Plus size={16} weight="bold" className="hidden min-[360px]:block" />
+              加入点菜单
+            </>
+          )}
         </button>
       </div>
 
