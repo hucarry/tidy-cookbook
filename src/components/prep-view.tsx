@@ -49,6 +49,10 @@ function WeeklyPlanPage({ onBack }: { onBack: () => void }) {
   const today = useCart((s) => s.today);
   const planSlots = useCart((s) => s.planSlots);
   const existingMeals = useCart((s) => s.meals);
+  const returnToPrep = () => {
+    onBack();
+    window.scrollTo({ top: 0, behavior: "instant" });
+  };
 
   return (
     <>
@@ -59,8 +63,7 @@ function WeeklyPlanPage({ onBack }: { onBack: () => void }) {
           className={cn(ui.iconBtn, "-ml-1.5 text-ink")}
           onClick={() => {
             haptic(4);
-            onBack();
-            window.scrollTo({ top: 0, behavior: "instant" });
+            returnToPrep();
           }}
         >
           <ArrowLeft size={19} />
@@ -77,6 +80,10 @@ function WeeklyPlanPage({ onBack }: { onBack: () => void }) {
             : savePlanSlot({ ...target, items })
         }
         onConfirmSlot={confirmPlanSlot}
+        onConfirmed={(date) => {
+          usePrepUi.getState().showDishesOn(date);
+          returnToPrep();
+        }}
       />
     </>
   );

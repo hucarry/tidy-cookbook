@@ -43,6 +43,8 @@ type PrepUi = {
   date: string | null;
   setRange: (range: PrepRange) => void;
   setDate: (date: string) => void;
+  /** 周计划下单后直接查看当天菜品，手动切日期仍保留所在分段。 */
+  showDishesOn: (date: string) => void;
 };
 
 export const usePrepUi = create<PrepUi>()(
@@ -54,6 +56,7 @@ export const usePrepUi = create<PrepUi>()(
       date: null,
       setRange: (range) => set({ range }),
       setDate: (date) => set({ range: "date", date }),
+      showDishesOn: (date) => set({ seg: "dishes", range: "date", date }),
     }),
     {
       name: "prep-ui",
