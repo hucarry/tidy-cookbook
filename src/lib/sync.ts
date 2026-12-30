@@ -157,6 +157,9 @@ export function connect() {
   sock.onopen = () => {
     attempt = 0;
     setStatus("online");
+    // 刷新后 localStorage 里可能还留着上条连接的 inflight，先排回 outbox 重放。
+    // set/remove/clear 都是幂等的绝对值操作，服务端已处理过时重发也安全。
+    useCart.getState().requeueInflight();
     flush();
     resendPending();
     // 心跳由 DO 的 setWebSocketAutoResponse("ping","pong") 在平台层应答，

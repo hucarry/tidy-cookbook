@@ -4,6 +4,7 @@ import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { normalizeDishId } from "@/data/dishes";
 import { useAuth } from "./auth-store";
+import { reconcileCartSnapshot } from "./cart-sync";
 import { mealDayOf } from "./meal-time";
 import type { BoughtMark, CartItem, CartOp, Meal, MealItem, RequestOp, Snapshot } from "./protocol";
 
@@ -187,18 +188,25 @@ export const useCart = create<CartState>()(
         requeueInflight: () =>
           set((s) => ({ outbox: [...s.inflight, ...s.outbox], inflight: [] })),
 
-        /** 服务端为准。inflight 到此确认完成。 */
+        /**
+         * 服务端快照只确认已经反映出的操作，未确认的操作继续按顺序重放。
+         * 初次连接可能先收到空快照，不能因此清掉刷新前留下的点菜单。
+         */
         applySnapshot: (snap) =>
-          set((s) => ({
-            today: snap.today || s.today,
-            items: (snap.items ?? []).map(fixItem),
-            meals: snap.meals ?? [],
-            serverBought: snap.bought ?? [],
-            // 本地还没确认的勾选继续叠在上面，快照再旧也不会把刚点的勾选盖回去
-            bought: overlayBuys(snap.bought ?? [], s.buyQueue),
-            stats: snap.stats ?? s.stats,
-            inflight: [],
-          })),
+          set((s) => {
+            const serverItems = (snap.items ?? []).map(fixItem);
+            const reconciled = reconcileCartSnapshot(serverItems, s.inflight, s.outbox, s.items);
+            return {
+              today: snap.today || s.today,
+              items: reconciled.items,
+              meals: snap.meals ?? [],
+              serverBought: snap.bought ?? [],
+              // 本地还没确认的勾选继续叠在上面，快照再旧也不会把刚点的勾选盖回去
+              bought: overlayBuys(snap.bought ?? [], s.buyQueue),
+              stats: snap.stats ?? s.stats,
+              inflight: reconciled.inflight,
+            };
+          }),
 
         queueBuy: (job) =>
           set((s) => {
