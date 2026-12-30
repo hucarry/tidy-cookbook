@@ -20,7 +20,7 @@ import {
   type SessionUser,
 } from "./auth";
 
-import { addDays, isMealDate, mealDayOf } from "../src/lib/meal-time";
+import { addDays, diffDays, isMealDate, mealDayOf } from "../src/lib/meal-time";
 import {
   assembleMeals,
   ITEM_COLS,
@@ -169,10 +169,19 @@ export default {
 
       if (url.pathname === "/api/sync") return connectKitchen(req, env, user);
 
-      if (url.pathname === "/api/history" && req.method === "GET") {
-        const limit = Math.min(50, Math.max(1, Number(url.searchParams.get("limit") || 15)));
+      if ((url.pathname === "/api/history" || url.pathname === "/api/history/range") && req.method === "GET") {
         const before = parseCursor(url.searchParams.get("before"));
         if (before === "bad") return json({ error: "before 格式不对" }, { status: 400 });
+        if (url.pathname === "/api/history/range") {
+          const from = url.searchParams.get("from");
+          const to = url.searchParams.get("to");
+          if (!isMealDate(from) || !isMealDate(to) || from > to)
+            return json({ error: "from / to 要是有效的起止日期 YYYY-MM-DD" }, { status: 400 });
+          if (diffDays(from, to) >= 366) return json({ error: "最多查询 366 天" }, { status: 400 });
+          // 日历和整周通常一页即可。旧数据可能一餐多单，仍按游标分批查明细。
+          return json(await listHistory(env.DB, user.kitchenId, 50, before, from, to));
+        }
+        const limit = Math.min(50, Math.max(1, Number(url.searchParams.get("limit") || 15)));
         const since = url.searchParams.get("since");
         if (since && !isMealDate(since)) return json({ error: "since 要是 YYYY-MM-DD" }, { status: 400 });
         return json(await listHistory(env.DB, user.kitchenId, limit, before, since || null));
@@ -369,19 +378,22 @@ function parseCursor(raw: string | null): Cursor | null | "bad" {
   return { date, slot: Number(slot), id };
 }
 
-/** 已吃的订单（meal_date < 今天），新的在前。游标翻页，since（YYYY-MM-DD）只看这天及以后 */
+/** 早于今天的订单，按 [since, to] 闭区间过滤，新的在前。 */
 async function listHistory(
   db: D1Database,
   kitchenId: string,
   limit = 15,
   before: Cursor | null = null,
   since: string | null = null,
+  to: string | null = null,
 ) {
   const today = mealDayOf(Date.now());
+  // 给 idx_meal_day 一个明确的上界，直达目标日期。今天已过饭点的订单来自实时快照。
+  const endExclusive = to && to < today ? addDays(to, 1) : today;
   let query = `SELECT ${MEAL_COLS}
          FROM meal m LEFT JOIN user u ON u.id = m.ordered_by
         WHERE m.kitchen_id = ? AND m.meal_date < ?`;
-  const binds: unknown[] = [kitchenId, today];
+  const binds: unknown[] = [kitchenId, endExclusive];
 
   if (since) {
     query += ` AND m.meal_date >= ?`;

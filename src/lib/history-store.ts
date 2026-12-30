@@ -18,10 +18,10 @@ export const RANGE_OPTIONS: { key: HistoryRange; label: string; days: number | n
   { key: "7d", label: "近 7 天", days: 7 },
 ];
 
-/** 范围起点（就餐日期，'YYYY-MM-DD'），以服务端认定的「今天」为准；「全部」返回 null */
+/** 起点和今天都计入范围。今天已过饭点的订单由实时快照补到列表顶部。 */
 export function getSinceDate(range: HistoryRange): string | null {
   const days = RANGE_OPTIONS.find((o) => o.key === range)?.days;
-  return days ? addDays(useCart.getState().today, -days) : null;
+  return days ? addDays(useCart.getState().today, 1 - days) : null;
 }
 
 export type RangeData = {
@@ -31,6 +31,7 @@ export type RangeData = {
   hasMore: boolean;
   nextCursor: string | null;
   error: string | null;
+  moreError: string | null;
   initialized: boolean;
 };
 
@@ -41,12 +42,16 @@ const createEmptyBucket = (): RangeData => ({
   hasMore: false,
   nextCursor: null,
   error: null,
+  moreError: null,
   initialized: false,
 });
 
 type HistoryState = {
   range: HistoryRange;
   cache: Record<HistoryRange, RangeData>;
+  /** 日历直查单独展示，不把不连续的订单插入普通分页，也不改变翻页游标。 */
+  day: (RangeData & { date: string }) | null;
+  selectDay: (date: string | null) => Promise<void>;
   setRange: (range: HistoryRange) => void;
   ensureRange: (range: HistoryRange, force?: boolean) => Promise<void>;
   loadMoreForRange: (range: HistoryRange) => Promise<void>;
@@ -74,18 +79,42 @@ const initialCache: Record<HistoryRange, RangeData> = {
 
 type Page = { meals: Meal[]; nextCursor: string | null; hasMore: boolean };
 
-async function fetchPage(range: HistoryRange, before: string | null): Promise<Page> {
+async function requestPage(url: string, signal?: AbortSignal): Promise<Page> {
+  const r = await fetch(url, { credentials: "same-origin", headers: authHeaders(), signal });
+  if (!r.ok) throw new Error(String(r.status));
+  const page = (await r.json()) as Page;
+  if (
+    !Array.isArray(page.meals) ||
+    typeof page.hasMore !== "boolean" ||
+    (page.hasMore && (typeof page.nextCursor !== "string" || !page.nextCursor))
+  ) {
+    throw new Error("订单分页数据不完整");
+  }
+  return page;
+}
+
+function fetchPage(range: HistoryRange, before: string | null): Promise<Page> {
   const params = new URLSearchParams({ limit: String(PAGE_SIZE) });
   // before 是服务端给的不透明游标，原样回传
   if (before !== null) params.set("before", before);
   const since = getSinceDate(range);
   if (since !== null) params.set("since", since);
-  const r = await fetch(`/api/history?${params.toString()}`, {
-    credentials: "same-origin",
-    headers: authHeaders(),
-  });
-  if (!r.ok) throw new Error(String(r.status));
-  return (await r.json()) as Page;
+  return requestPage(`/api/history?${params}`);
+}
+
+/** 日历定位、复制上周共用。按 [from, to] 查最多 366 天内早于今天的正式订单，不读写列表缓存。 */
+export async function fetchHistoryRange(from: string, to: string, signal?: AbortSignal): Promise<Meal[]> {
+  const params = new URLSearchParams({ from, to });
+  const meals: Meal[] = [];
+  const cursors = new Set<string>();
+  for (;;) {
+    const page = await requestPage(`/api/history/range?${params}`, signal);
+    meals.push(...page.meals);
+    if (!page.hasMore) return meals;
+    if (!page.nextCursor || cursors.has(page.nextCursor)) throw new Error("订单翻页游标无效");
+    cursors.add(page.nextCursor);
+    params.set("before", page.nextCursor);
+  }
 }
 
 /**
@@ -95,6 +124,14 @@ async function fetchPage(range: HistoryRange, before: string | null): Promise<Pa
 const gen: Record<HistoryRange, number> = { all: 0, "7d": 0, "30d": 0, "90d": 0 };
 
 export const useHistory = create<HistoryState>()((set, get) => {
+  let dayRequest: AbortController | null = null;
+
+  // 刚拉回来的订单已包含最新点评，撤掉这些订单的旧覆盖。
+  const remainingReviews = (meals: Meal[]) => {
+    const fresh = new Set(meals.map((m) => m.id));
+    return Object.fromEntries(Object.entries(get().reviews).filter(([id]) => !fresh.has(id)));
+  };
+
   /** 只改一个范围；永远基于最新状态合并，不用请求发出前的旧快照 */
   const patch = (range: HistoryRange, fn: (b: RangeData) => Partial<RangeData>) => {
     const cache = get().cache;
@@ -106,8 +143,32 @@ export const useHistory = create<HistoryState>()((set, get) => {
     range: "all",
     cache: initialCache,
     reviews: {},
+    day: null,
+
+    selectDay: async (date) => {
+      dayRequest?.abort();
+      if (!date) {
+        dayRequest = null;
+        set({ day: null });
+        return;
+      }
+
+      const request = new AbortController();
+      dayRequest = request;
+      const day = { ...createEmptyBucket(), date };
+      set({ day: { ...day, loading: true } });
+      try {
+        const meals = await fetchHistoryRange(date, date, request.signal);
+        if (request.signal.aborted) return;
+        set({ day: { ...day, meals, initialized: true }, reviews: remainingReviews(meals) });
+      } catch {
+        if (request.signal.aborted) return;
+        set({ day: { ...day, error: "加载当天订单失败，请重试" } });
+      }
+    },
 
     setRange: (range) => {
+      if (get().day) void get().selectDay(null);
       if (get().range === range) return;
       set({ range });
       void get().ensureRange(range);
@@ -118,14 +179,11 @@ export const useHistory = create<HistoryState>()((set, get) => {
       if (!force && (bucket.initialized || bucket.loading)) return;
 
       const my = ++gen[range];
-      patch(range, () => ({ loading: true, loadingMore: false, error: null }));
+      patch(range, () => ({ loading: true, loadingMore: false, error: null, moreError: null }));
       try {
         const data = await fetchPage(range, null);
         if (my !== gen[range]) return;
-        // 服务端刚返回的点评是最新的：这些订单的本地覆盖作废，避免盖住别的设备上的修改
-        const fresh = new Set(data.meals.map((m) => m.id));
-        const kept = Object.fromEntries(Object.entries(get().reviews).filter(([id]) => !fresh.has(id)));
-        set({ reviews: kept });
+        set({ reviews: remainingReviews(data.meals) });
         patch(range, () => ({
           meals: data.meals,
           hasMore: Boolean(data.hasMore),
@@ -142,15 +200,16 @@ export const useHistory = create<HistoryState>()((set, get) => {
 
     loadMoreForRange: async (range) => {
       const bucket = get().cache[range];
-      if (!bucket || bucket.loading || bucket.loadingMore || !bucket.hasMore || bucket.nextCursor === null) {
+      if (!bucket?.initialized || bucket.loading || bucket.loadingMore || !bucket.hasMore || bucket.nextCursor === null) {
         return;
       }
 
       const my = gen[range];
-      patch(range, () => ({ loadingMore: true }));
+      patch(range, () => ({ loadingMore: true, moreError: null }));
       try {
         const data = await fetchPage(range, bucket.nextCursor);
         if (my !== gen[range]) return;
+        if (data.hasMore && data.nextCursor === bucket.nextCursor) throw new Error("订单翻页游标无效");
         patch(range, (b) => {
           // 翻页期间可能删了单或刷新过，按 id 去重合并到最新列表上
           const seen = new Set(b.meals.map((m) => m.id));
@@ -163,22 +222,26 @@ export const useHistory = create<HistoryState>()((set, get) => {
         });
       } catch {
         if (my !== gen[range]) return;
-        patch(range, () => ({ loadingMore: false }));
+        patch(range, () => ({ loadingMore: false, moreError: "加载更多订单失败" }));
       }
     },
 
     removeFromCache: (id) => {
-      const drop = (b: RangeData): RangeData => ({ ...b, meals: b.meals.filter((m) => m.id !== id) });
-      const c = get().cache;
-      set({ cache: { all: drop(c.all), "7d": drop(c["7d"]), "30d": drop(c["30d"]), "90d": drop(c["90d"]) } });
+      const drop = <T extends RangeData>(b: T) => ({ ...b, meals: b.meals.filter((m) => m.id !== id) });
+      const { cache: c, day } = get();
+      set({
+        cache: { all: drop(c.all), "7d": drop(c["7d"]), "30d": drop(c["30d"]), "90d": drop(c["90d"]) },
+        day: day && drop(day),
+      });
     },
 
     updateReview: (mealId: string, review: MealReview | null) => {
       const updateMeals = (meals: Meal[]) =>
         meals.map((m) => (m.id === mealId ? { ...m, review } : m));
-      const c = get().cache;
+      const { cache: c, day } = get();
       set({
         reviews: { ...get().reviews, [mealId]: review },
+        day: day && { ...day, meals: updateMeals(day.meals) },
         cache: {
           all: { ...c.all, meals: updateMeals(c.all.meals) },
           "7d": { ...c["7d"], meals: updateMeals(c["7d"].meals) },
@@ -191,11 +254,19 @@ export const useHistory = create<HistoryState>()((set, get) => {
     setReviews: (map) => set({ reviews: { ...get().reviews, ...map } }),
 
     invalidateAll: async () => {
-      const cleared = Object.fromEntries(
-        Object.entries(get().cache).map(([k, v]) => [k, { ...v, initialized: false }]),
-      ) as Record<HistoryRange, RangeData>;
+      // 切日时其它范围也可能正在预取。作废在途请求，避免旧起点的响应重新标记为有效。
+      const { cache, day, selectDay, ensureRange, range } = get();
+      const cleared = { ...cache };
+      for (const { key } of RANGE_OPTIONS) {
+        ++gen[key];
+        const bucket = cache[key];
+        // 切日后即使重拉失败，也不把已经滑出时间范围的旧餐留在列表中。
+        const since = getSinceDate(key);
+        const meals = since ? bucket.meals.filter((m) => m.mealDate >= since) : bucket.meals;
+        cleared[key] = { ...bucket, meals, initialized: false, loading: false, loadingMore: false };
+      }
       set({ cache: cleared });
-      await get().ensureRange(get().range, true);
+      await Promise.all([ensureRange(range, true), day && selectDay(day.date)]);
     },
   };
 });
@@ -206,20 +277,18 @@ useCart.subscribe((s) => {
   if (s.today === lastToday) return;
   lastToday = s.today;
   // 历史页还没打开过就不用拉
-  if (!Object.values(useHistory.getState().cache).some((b) => b.initialized)) return;
+  if (!Object.values(useHistory.getState().cache).some((b) => b.initialized || b.loading)) return;
   void useHistory.getState().invalidateAll();
 });
 
 // 订单可能在别的设备上被补录、修改、删除，这些不走实时同步。
 // 每次切到订单页，把已加载的数据静默重拉一次（列表先照旧显示，拉到再替换）
 useTabs.subscribe((s, prev) => {
+  if (prev.activeTab === "history" && s.activeTab !== "history" && useHistory.getState().day) {
+    void useHistory.getState().selectDay(null);
+  }
   if (s.activeTab !== "history" || prev.activeTab === "history") return;
-  const { range, cache } = useHistory.getState();
+  const { range, cache, invalidateAll } = useHistory.getState();
   if (!cache[range]?.initialized) return;
-  // 其它时间段标记为过期，切过去时再拉
-  const stale = Object.fromEntries(
-    Object.entries(cache).map(([k, v]) => [k, k === range ? v : { ...v, initialized: false }]),
-  ) as Record<HistoryRange, RangeData>;
-  useHistory.setState({ cache: stale });
-  void useHistory.getState().ensureRange(range, true);
+  void invalidateAll();
 });

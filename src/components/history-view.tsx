@@ -10,8 +10,9 @@ import { getDish } from "@/data/dishes";
 import { canDelete, useAuth } from "@/lib/auth-store";
 import { useConfirm } from "@/lib/confirm-store";
 import { deleteMeal } from "@/lib/meal-actions";
-import { addDays } from "@/lib/meal-time";
+import { shortDate } from "@/lib/meal-time";
 import {
+  getSinceDate,
   RANGE_OPTIONS,
   useHistory,
   type HistoryRange,
@@ -37,6 +38,7 @@ export function HistoryView() {
   const [accountOpen, setAccountOpen] = useState(false);
   const range = useHistory((s) => s.range);
   const cache = useHistory((s) => s.cache);
+  const day = useHistory((s) => s.day);
   const setRange = useHistory((s) => s.setRange);
   const ensureRange = useHistory((s) => s.ensureRange);
   const confirm = useConfirm((s) => s.confirm);
@@ -45,7 +47,7 @@ export function HistoryView() {
   const containerRef = useRef<HTMLDivElement>(null);
   const trackRef = useRef<HTMLDivElement>(null);
 
-  // 当前激活的 tab 索引 (0: all, 1: 7d, 2: 30d, 3: 90d)
+  // 当前激活的 tab 索引
   const activeIndex = RANGE_OPTIONS.findIndex((o) => o.key === range);
 
   // 跟踪跟手水平拖动的实时像素位移
@@ -94,37 +96,35 @@ export function HistoryView() {
     paneOf(range)?.scrollTo({ top: 0, behavior: "smooth" });
   };
 
-  /**
-   * 定位到某一天的订单：
-   * 当前时间段装不下这天就切到「全部」；没翻到那么早就一页页往后加载，再滚过去（上方留一个卡片间距）
-   */
+  // 已完整加载的日期直接定位；未加载或跨分页的日期只查当天。
   const jumpToDate = async (date: string) => {
     const today = useCart.getState().today;
-    const cur = useHistory.getState().range;
-    const days = RANGE_OPTIONS.find((o) => o.key === cur)?.days;
-    const target: HistoryRange = days && today && date < addDays(today, -days) ? "all" : cur;
+    const { range: cur, cache, selectDay } = useHistory.getState();
+    const since = getSinceDate(cur);
+    const target = since && date < since ? "all" : cur;
     if (target !== cur) setRange(target);
 
-    await useHistory.getState().ensureRange(target);
-    for (let i = 0; i < 60; i++) {
-      const b = useHistory.getState().cache[target];
-      if (b.loading || b.loadingMore) {
-        await new Promise((r) => setTimeout(r, 80));
-        continue;
-      }
-      if (!b.hasMore || b.meals.some((m) => m.mealDate <= date)) break;
-      await useHistory.getState().loadMoreForRange(target);
-    }
-    // 等新卡片渲染出来
-    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-
-    const pane = paneOf(target);
-    const el = pane?.querySelector<HTMLElement>(`[data-meal-date="${date}"]`);
-    if (!pane || !el) {
-      toast(date >= today ? "这天的订单还没吃，在备菜里" : "这天没有订单");
+    const bucket = cache[target];
+    const cached =
+      bucket.initialized && !bucket.loading && !bucket.error &&
+      bucket.meals.some((m) => m.mealDate === date) &&
+      (!bucket.hasMore || bucket.meals.at(-1)?.mealDate !== date);
+    const lookup = date < today && !cached ? date : null;
+    await selectDay(lookup);
+    if (date >= today && !finishedToday.some((m) => m.mealDate === date)) {
+      toast("这天的订单还没吃，在备菜里");
       return;
     }
-    const top = el.getBoundingClientRect().top - pane.getBoundingClientRect().top + pane.scrollTop - 12;
+
+    // 等新卡片渲染出来。快速连点、退出单日查看或切换范围后不再滚动旧目标。
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const state = useHistory.getState();
+    if (state.range !== target || (state.day?.date ?? null) !== lookup || state.day?.loading || state.day?.error) return;
+    const pane = paneOf(target);
+    const el = pane?.querySelector<HTMLElement>(`[data-meal-date="${date}"]`);
+    if (!pane || !el) return;
+    const anchor = pane.querySelector("[data-day-heading]") ?? el;
+    const top = anchor.getBoundingClientRect().top - pane.getBoundingClientRect().top + pane.scrollTop - 12;
     pane.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
     el.classList.add("ring-2", "ring-accent/60");
     setTimeout(() => el.classList.remove("ring-2", "ring-accent/60"), 1600);
@@ -132,7 +132,7 @@ export function HistoryView() {
 
   // 点击胶囊切换
   const handleSelectTab = (newRange: HistoryRange) => {
-    if (newRange === range) return;
+    if (newRange === range && !day) return;
     haptic(6);
     setRange(newRange);
   };
@@ -230,7 +230,8 @@ export function HistoryView() {
     touchStateRef.current = null;
   };
 
-  const currentBucket = cache[range];
+  const currentBucket = day ?? cache[range];
+  const count = currentBucket.meals.length + (day ? 0 : finishedToday.length);
 
   return (
     <div
@@ -248,19 +249,23 @@ export function HistoryView() {
                   <span className="size-1.5 rounded-full bg-accent animate-pulse" />
                   <span>正在加载…</span>
                 </div>
-              ) : currentBucket.meals.length + finishedToday.length > 0 ? (
+              ) : day ? (
+                <p className="text-[11px] text-ink-3">
+                  {day.date}{!day.error && ` · ${count} 餐`}
+                </p>
+              ) : count > 0 ? (
                 <p className="text-[11px] text-ink-3">
                   {range === "all" ? (
                     <>
-                      共 <span className="tabular-nums font-medium text-ink-2">{currentBucket.meals.length + finishedToday.length}</span> 餐
+                      共 <span className="tabular-nums font-medium text-ink-2">{count}</span> 餐
                     </>
                   ) : (
                     <>
                       {RANGE_OPTIONS.find((o) => o.key === range)?.label} ·{" "}
-                      <span className="tabular-nums font-medium text-ink-2">{currentBucket.meals.length + finishedToday.length}</span> 餐
+                      <span className="tabular-nums font-medium text-ink-2">{count}</span> 餐
                     </>
                   )}
-                  {currentBucket.hasMore && <span className="ml-1 text-ink-3">（下滑加载更多）</span>}
+                  {currentBucket.hasMore && !currentBucket.moreError && <span className="ml-1 text-ink-3">（下滑加载更多）</span>}
                 </p>
               ) : (
                 <p className="text-[11px] text-ink-3">暂无记录</p>
@@ -346,9 +351,10 @@ export function HistoryView() {
             <div key={opt.key} className="h-full w-full flex-1 overflow-hidden">
               <HistoryTabPane
                 rangeKey={opt.key}
-                data={cache[opt.key]}
+                data={opt.key === range ? currentBucket : cache[opt.key]}
+                selectedDate={opt.key === range ? day?.date : undefined}
                 canDeleteRecord={canDelete(me)}
-                onSelectDate={(d) => void jumpToDate(d)}
+                onSelectDate={jumpToDate}
                 onOpenDetail={openDetail}
                 onScrollTop={onPaneScroll}
               />
@@ -398,6 +404,7 @@ export function HistoryView() {
 function HistoryTabPane({
   rangeKey,
   data,
+  selectedDate,
   canDeleteRecord,
   onSelectDate,
   onOpenDetail,
@@ -405,6 +412,7 @@ function HistoryTabPane({
 }: {
   rangeKey: HistoryRange;
   data: RangeData;
+  selectedDate?: string;
   canDeleteRecord: boolean;
   onSelectDate: (date: string) => void;
   onOpenDetail: () => void;
@@ -412,11 +420,13 @@ function HistoryTabPane({
 }) {
   const loadMoreForRange = useHistory((s) => s.loadMoreForRange);
   const ensureRange = useHistory((s) => s.ensureRange);
+  const selectDay = useHistory((s) => s.selectDay);
   const sentinelRef = useRef<HTMLDivElement>(null);
+  const { meals: fetched, loading, loadingMore, hasMore, error, moreError, initialized } = data;
   // 触底流式翻页加载
   useEffect(() => {
     const el = sentinelRef.current;
-    if (!el || !data.hasMore || data.loadingMore) return;
+    if (!el || !hasMore || loading || loadingMore || error || moreError) return;
 
     const observer = new IntersectionObserver(
       (entries) => {
@@ -429,12 +439,12 @@ function HistoryTabPane({
 
     observer.observe(el);
     return () => observer.disconnect();
-  }, [data.hasMore, data.loadingMore, rangeKey, loadMoreForRange]);
+  }, [hasMore, loading, loadingMore, error, moreError, rangeKey, loadMoreForRange]);
 
-  const { meals: fetched, loading, loadingMore, hasMore, error, initialized } = data;
   // 今天已经过了饭点的那几顿（还在实时快照里），排在最上面
   const { finishedToday } = useMealsSplit();
-  const meals = finishedToday.length ? [...finishedToday, ...fetched] : fetched;
+  const meals = !selectedDate && finishedToday.length ? [...finishedToday, ...fetched] : fetched;
+  const emptyText = rangeKey === "all" ? "还没有记录" : `${RANGE_OPTIONS.find((o) => o.key === rangeKey)?.label}暂无记录`;
 
   return (
     <div
@@ -449,6 +459,15 @@ function HistoryTabPane({
         </div>
       )}
 
+      {selectedDate && (
+        <div data-day-heading className="mb-3 flex items-center justify-between">
+          <h2 className="font-display text-[15px] text-ink">{shortDate(selectedDate)} 的订单</h2>
+          <button type="button" className={cn(ui.chip, ui.chipOff)} onClick={() => void selectDay(null)}>
+            返回列表
+          </button>
+        </div>
+      )}
+
       {/* 正在加载骨架屏 */}
       {loading && meals.length === 0 && (
         <div className="flex flex-col gap-3 pb-4">
@@ -458,13 +477,16 @@ function HistoryTabPane({
       )}
 
       {error && !loading && (
-        <Placeholder text={error} retry={() => void ensureRange(rangeKey, true)} />
+        <Placeholder
+          text={error}
+          retry={() => void (selectedDate ? selectDay(selectedDate) : ensureRange(rangeKey, true))}
+        />
       )}
 
       {initialized && !loading && !error && meals.length === 0 && (
         <Placeholder
-          text={rangeKey === "all" ? "还没有记录" : `${RANGE_OPTIONS.find((o) => o.key === rangeKey)?.label}暂无记录`}
-          hint={rangeKey === "all" ? "吃过的订单会出现在这里" : undefined}
+          text={selectedDate ? "这天没有订单" : emptyText}
+          hint={!selectedDate && rangeKey === "all" ? "吃过的订单会出现在这里" : undefined}
         />
       )}
 
@@ -477,7 +499,15 @@ function HistoryTabPane({
       </div>
 
       {/* 底部触底指示器 */}
-      {hasMore && (
+      {moreError && (
+        <div role="alert" className="flex items-center justify-center gap-3 py-4 text-[12px] text-ink-2">
+          <span className="text-chili">{moreError}</span>
+          <button type="button" className={cn(ui.chip, ui.chipOff)} onClick={() => void loadMoreForRange(rangeKey)}>
+            重试
+          </button>
+        </div>
+      )}
+      {hasMore && !moreError && (
         <div ref={sentinelRef} className="flex items-center justify-center py-4">
           {loadingMore ? (
             <div className="flex items-center gap-2 text-[11.5px] text-ink-3">
@@ -490,7 +520,7 @@ function HistoryTabPane({
         </div>
       )}
 
-      {!hasMore && meals.length >= 15 && (
+      {!selectedDate && !hasMore && meals.length >= 15 && (
         <p className="py-6 text-center text-[10.5px] tracking-wider text-ink-3">
           — 没有更早的订单了 —
         </p>
