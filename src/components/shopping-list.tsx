@@ -4,6 +4,7 @@ import { useMemo } from "react";
 import { Check, CopySimple, Minus } from "@phosphor-icons/react";
 import { toast } from "sonner";
 import { buy, drainBuys, newReqId } from "@/lib/meal-actions";
+import { selectPrepMeals, usePrepUi } from "@/lib/prep-store";
 import type { Meal } from "@/lib/protocol";
 import { buildMealShoppingList, isBought, type MealShopItem } from "@/lib/shopping";
 import { useCart } from "@/lib/store";
@@ -13,11 +14,18 @@ import { GroupCard, GroupRow } from "./grouped-list";
 
 /**
  * 买菜清单的数据：主料 / 辅料 / 调料一视同仁，都能勾选、都计进度。
- * 备菜页的概要、分段标签和清单本身共用这一份算法。
+ * 先筛正式订单，再合并食材。菜品、概要、进度和勾选共用同一批订单。
  */
-export function useShoppingData(meals: Meal[]) {
+export function useShoppingData(upcoming: Meal[], today: string) {
+  const range = usePrepUi((s) => s.range);
+  const picked = usePrepUi((s) => s.date);
   const bought = useCart((s) => s.bought);
   const buyQueue = useCart((s) => s.buyQueue);
+  const selection = useMemo(
+    () => selectPrepMeals(upcoming, today, range, picked),
+    [upcoming, today, range, picked],
+  );
+  const { meals } = selection;
   const { groups, items, showSource } = useMemo(() => {
     const groups = buildMealShoppingList(meals);
     // 清单已跨组按食材名合并，同名食材只占一行。
@@ -29,26 +37,37 @@ export function useShoppingData(meals: Meal[]) {
     return { groups, items, showSource: dishIds.size > 1 };
   }, [meals]);
 
-  return useMemo(() => {
+  const { checked, pending } = useMemo(() => {
     const checked = new Set<string>();
     for (const item of items.values()) {
       if (isBought(item, bought)) checked.add(item.name);
     }
-    // 「全部」下勾选后可能切到某一天，反之亦然。只计与当前行订单有交集的勾选或取消。
+    // 跨周、跨天切换时，只计与当前行订单有交集的勾选或取消。
     const pending = new Set<string>();
     for (const job of buyQueue) {
       const item = items.get(job.name);
       if (item && job.mealIds.some((id) => item.mealIds.includes(id))) pending.add(job.name);
     }
-    return { groups, showSource, total: items.size, done: checked.size, checked, pending };
-  }, [groups, items, showSource, bought, buyQueue]);
+    return { checked, pending };
+  }, [items, bought, buyQueue]);
+
+  return {
+    ...selection,
+    range,
+    groups,
+    showSource,
+    total: items.size,
+    done: checked.size,
+    checked,
+    pending,
+  };
 }
 
 /** 分割线缩进：行内左边距 14 + 勾选圈 20 + 间距 10 */
 const ROW_INSET = 44;
 
 /**
- * 买菜清单：只汇总传进来的订单（备菜页已按日期筛好），勾选状态实时同步给所有人。
+ * 买菜清单：只显示当前筛选范围的食材，勾选状态实时同步给所有人。
  * 样式是 iOS 分组列表：组标题在卡片外，卡片内一行一样食材。
  * 顺序固定，勾选不改变行高和位置；多道菜时在食材下方显示来源。
  */

@@ -1,13 +1,14 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import type { Icon } from "@phosphor-icons/react";
 import { motion, useMotionValueEvent, useTransform } from "motion/react";
+import { toast } from "sonner";
 import { getDish } from "@/data/dishes";
 import { catIcon, prepTabIcon, tabIcon } from "@/lib/icons";
 import { dayLabel, shortDate } from "@/lib/meal-time";
 import { deleteMeal } from "@/lib/meal-actions";
-import { usePrepUi, type PrepSeg } from "@/lib/prep-store";
+import { usePrepUi, type PrepRange, type PrepSeg } from "@/lib/prep-store";
 import type { Meal } from "@/lib/protocol";
 import { useCart } from "@/lib/store";
 import { catTheme } from "@/lib/theme";
@@ -19,61 +20,36 @@ import { MealTicket } from "./meal-ticket";
 import { ShoppingList, useShoppingData } from "./shopping-list";
 import { SwipePanels, usePager, type Pager } from "./swipe-panels";
 
-/** 日期胶囊里「全部」的值 */
-const ALL = "all";
-
 const SEGS: PrepSeg[] = ["dishes", "shop"];
+const RANGES: { key: PrepRange; label: string }[] = [
+  { key: "thisWeek", label: "本周" },
+  { key: "nextWeek", label: "下周" },
+  { key: "all", label: "全部" },
+  { key: "date", label: "指定日期" },
+];
 
 /**
- * 备菜页：就餐日期 >= 今天的订单。两个并排的视图——菜品（一餐一组）和买菜清单，
+ * 备菜页：仅显示还未过饭点的订单。两个并排的视图——菜品（一餐一组）和买菜清单，
  * 顶部 iOS 分段控件切换，也可以左右滑动。
  * 订单编辑面板由 tabs-host 全局挂一份，这里只管 openMealEdit。
  */
 export function PrepView() {
-  // 过了饭点的那顿已经挪到订单页
-  const { upcoming: meals } = useMealsSplit();
+  const { upcoming } = useMealsSplit();
   const today = useCart((s) => s.today);
   const seg = usePrepUi((s) => s.seg);
   const setSeg = usePrepUi((s) => s.setSeg);
-  // null = 没手动选过，用「最近要做的那天」
-  const [picked, setPicked] = useState<string | null>(null);
-
   const index = SEGS.indexOf(seg);
   const pager = usePager(index);
-
-  const sorted = useMemo(
-    () =>
-      [...meals].sort((a, b) =>
-        a.mealDate === b.mealDate ? a.slot - b.slot : a.mealDate < b.mealDate ? -1 : 1,
-      ),
-    [meals],
-  );
-  const days = useMemo(() => [...new Set(sorted.map((m) => m.mealDate))], [sorted]);
-
-  // 选中的那天没订单了（被删 / 过了切日点）就回到最近那天
-  const day = picked === ALL ? ALL : picked && days.includes(picked) ? picked : (days[0] ?? ALL);
-  const shown = useMemo(
-    () => (day === ALL ? sorted : sorted.filter((m) => m.mealDate === day)),
-    [sorted, day],
-  );
-
-  const shop = useShoppingData(shown);
-
-  if (sorted.length === 0) {
-    return (
-      <div className="flex min-h-[calc(100dvh-3.5rem-env(safe-area-inset-bottom))] flex-col px-4 pt-4">
-        <header>
-          <h1 className="font-display text-[22px] tracking-wider text-ink">备菜</h1>
-        </header>
-        <div className="flex flex-1 items-center justify-center pb-16">
-          <Empty />
-        </div>
-      </div>
-    );
-  }
-
+  const shop = useShoppingData(upcoming, today);
+  const { meals: shown, range, days, date } = shop;
+  const hasUpcoming = upcoming.length > 0;
   const dishCount = shown.reduce((n, m) => n + m.items.length, 0);
-  const label = (d: string) => dayLabel(d, today) ?? shortDate(d, today);
+
+  // 标题栏和空状态共用入口，接入周计划视图时只需替换这里。
+  const openWeeklyPlan = () => {
+    haptic(6);
+    toast("周计划即将开放");
+  };
 
   const pick = (i: number) => {
     if (i === index) return;
@@ -86,74 +62,128 @@ export function PrepView() {
     // 至少铺满到底栏上方，面板内容短时下面的空白也在滑动区里
     <div className="flex min-h-[calc(100dvh-3.5rem-env(safe-area-inset-bottom))] flex-col">
       <header className="px-4 pt-4 pb-1">
-        <h1 className="font-display text-[22px] tracking-wider text-ink">备菜</h1>
-        <p className="mt-1 text-[12px] text-ink-3">
-          <span className="tabular-nums text-ink-2">{shown.length}</span> 餐 ·{" "}
-          <span className="tabular-nums text-ink-2">{dishCount}</span> 道菜
-        </p>
+        <div className="flex items-center justify-between">
+          <h1 className="font-display text-[22px] tracking-wider text-ink">备菜</h1>
+          <button type="button" onClick={openWeeklyPlan} className={cn(ui.chip, ui.chipSoft)}>
+            周计划
+          </button>
+        </div>
+        {hasUpcoming && (
+          <p className="mt-1 text-[12px] text-ink-3" aria-live="polite">
+            <span className="tabular-nums text-ink-2">{shown.length}</span> 餐 ·{" "}
+            <span className="tabular-nums text-ink-2">{dishCount}</span> 道菜
+          </p>
+        )}
       </header>
 
       {/* 吸顶：分段控件 + 日期筛选，同时作用于两个视图 */}
-      <div className="sticky top-0 z-20 bg-paper/90 backdrop-blur-lg hairline-b">
-        <PrepSegmented
+      {hasUpcoming && (
+        <div className="sticky top-0 z-20 bg-paper/90 backdrop-blur-lg hairline-b">
+          <PrepSegmented
+            pager={pager}
+            index={index}
+            onPick={pick}
+            items={[
+              { text: "菜品", Icon: prepTabIcon.dishes, badge: String(dishCount) },
+              {
+                text: "买菜清单",
+                Icon: prepTabIcon.shopping,
+                badge: shop.total > 0 ? `${shop.done}/${shop.total}` : undefined,
+              },
+            ]}
+          />
+          <PrepFilters range={range} days={days} date={date} today={today} />
+        </div>
+      )}
+
+      {shown.length === 0 ? (
+        <div className="flex flex-1 items-center justify-center pb-16">
+          <Empty
+            rangeLabel={hasUpcoming ? RANGES.find((r) => r.key === range)?.label : undefined}
+            onOpenWeeklyPlan={openWeeklyPlan}
+          />
+        </div>
+      ) : (
+        <SwipePanels
+          className="flex-1"
           pager={pager}
           index={index}
-          onPick={pick}
-          items={[
-            { text: "菜品", Icon: prepTabIcon.dishes, badge: String(dishCount) },
-            {
-              text: "买菜清单",
-              Icon: prepTabIcon.shopping,
-              badge: shop.total > 0 ? `${shop.done}/${shop.total}` : undefined,
-            },
+          onIndexChange={(i) => setSeg(SEGS[i])}
+          panels={[
+            <div key="dishes" className="px-4 pt-3 pb-8">
+              <DishGroups meals={shown} />
+            </div>,
+            <div key="shop" className="px-4 pt-3 pb-8">
+              <ShoppingList data={shop} />
+            </div>,
           ]}
         />
-        {days.length > 1 && (
-          <div
-            role="radiogroup"
-            aria-label="按天筛选"
-            className="no-scrollbar flex gap-2 overflow-x-auto px-4 pt-0.5 pb-2.5"
-          >
-            {[ALL, ...days].map((d) => {
-              const on = d === day;
-              return (
-                <button
-                  key={d}
-                  type="button"
-                  role="radio"
-                  aria-checked={on}
-                  onClick={() => {
-                    if (on) return;
-                    haptic(6);
-                    setPicked(d);
-                  }}
-                  className={cn(
-                    ui.chip,
-                    on ? ui.chipOn : ui.chipOff,
-                  )}
-                >
-                  {d === ALL ? "全部" : label(d)}
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </div>
+      )}
+    </div>
+  );
+}
 
-      <SwipePanels
-        className="flex-1"
-        pager={pager}
-        index={index}
-        onIndexChange={(i) => setSeg(SEGS[i])}
-        panels={[
-          <div key="dishes" className="px-4 pt-3 pb-8">
-            <DishGroups meals={shown} />
-          </div>,
-          <div key="shop" className="px-4 pt-3 pb-8">
-            <ShoppingList data={shop} />
-          </div>,
-        ]}
-      />
+// 切回「指定日期」或原日期的订单被删时，让选中项保持可见。
+function revealDay(button: HTMLButtonElement | null) {
+  button?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+}
+
+function PrepFilters({
+  range,
+  days,
+  date,
+  today,
+}: {
+  range: PrepRange;
+  days: string[];
+  date: string | null;
+  today: string;
+}) {
+  const setRange = usePrepUi((s) => s.setRange);
+  const setDate = usePrepUi((s) => s.setDate);
+  return (
+    <div className="pt-0.5 pb-2.5">
+      <div role="group" aria-label="备菜范围" className="grid grid-cols-4 gap-2 px-4">
+        {RANGES.map(({ key, label }) => (
+          <button
+            key={key}
+            type="button"
+            aria-pressed={range === key}
+            onClick={() => {
+              if (range === key) return;
+              haptic(6);
+              setRange(key);
+            }}
+            className={cn(ui.chip, "px-1", range === key ? ui.chipOn : ui.chipOff)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {range === "date" && (
+        <div
+          role="group"
+          aria-label="就餐日期"
+          className="no-scrollbar mt-2 flex gap-2 overflow-x-auto px-4"
+        >
+          {days.map((day) => (
+            <button
+              key={day}
+              ref={date === day ? revealDay : undefined}
+              type="button"
+              aria-pressed={date === day}
+              onClick={() => {
+                if (date === day) return;
+                haptic(6);
+                setDate(day);
+              }}
+              className={cn(ui.chip, date === day ? ui.chipSoft : ui.chipOff)}
+            >
+              {dayLabel(day, today) ?? shortDate(day, today)}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -230,45 +260,72 @@ function DishGroups({ meals }: { meals: Meal[] }) {
 
 const FishIcon = catIcon.seafood;
 
-function Empty() {
+function Empty({
+  rangeLabel,
+  onOpenWeeklyPlan,
+}: {
+  rangeLabel?: string;
+  onOpenWeeklyPlan: () => void;
+}) {
   // 和点菜单一样忽略已下架的菜，避免把人带到空的点菜单。
   const hasDishes = useCart((s) => s.items.some((i) => i.qty > 0 && !!getDish(i.dishId)));
   const setActiveTab = useTabs((s) => s.setActiveTab);
+  const setRange = usePrepUi((s) => s.setRange);
   const PrimaryIcon = hasDishes ? tabIcon.cart : tabIcon.menu;
   const goTo = (tab: TabKey) => {
     haptic(6);
     setActiveTab(tab);
   };
+  const hint = hasDishes
+    ? "点菜单里已有菜，下单后生成买菜清单。"
+    : "去菜单挑几道菜，或随机抽一道试试。";
+  const action = cn(ui.chip, "h-10 px-4 text-[13px]");
 
   return (
     <div className="flex flex-col items-center justify-center px-4 text-center">
       <p className="flex items-center gap-1.5 font-display text-[18px] tracking-wider text-ink">
-        还没有要做的菜
+        {rangeLabel}还没有要做的菜
         {/* 与菜单页「海鲜」分类同一个图标、同一个墨青色 */}
         <FishIcon size={20} weight="fill" color={catTheme.seafood.hex} style={{ opacity: 0.7 }} aria-hidden />
       </p>
       <p className="mt-2 text-[12.5px] leading-relaxed text-ink-3">
-        {hasDishes ? "点菜单里已有菜，下单后生成买菜清单。" : "去菜单挑几道菜，或随机抽一道试试。"}
+        {rangeLabel ? "其他日期还有订单，可以切换日期查看。" : hint}
       </p>
-      <div className="mt-6 flex flex-wrap justify-center gap-2.5">
-        <button
-          type="button"
-          onClick={() => goTo(hasDishes ? "cart" : "menu")}
-          className="flex items-center gap-1.5 rounded-full bg-accent px-5 py-2.5 text-[13px] text-white transition active:scale-[0.97]"
-        >
-          <PrimaryIcon size={15} aria-hidden />
-          {hasDishes ? "去下单" : "去点菜"}
-        </button>
-        {!hasDishes && (
+      <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+        {rangeLabel ? (
+          <button
+            type="button"
+            onClick={() => {
+              haptic(6);
+              setRange("all");
+            }}
+            className={cn(action, ui.chipOn)}
+          >
+            查看全部
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => goTo(hasDishes ? "cart" : "menu")}
+            className={cn(action, ui.chipOn)}
+          >
+            <PrimaryIcon size={15} aria-hidden />
+            {hasDishes ? "去下单" : "去点菜"}
+          </button>
+        )}
+        {!rangeLabel && !hasDishes && (
           <button
             type="button"
             onClick={() => goTo("draw")}
-            className="flex items-center gap-1.5 rounded-full border border-line-2 bg-card px-5 py-2.5 text-[13px] text-ink transition active:scale-[0.97]"
+            className={cn(action, ui.chipOff)}
           >
             <tabIcon.draw size={15} aria-hidden />
             抽一道
           </button>
         )}
+        <button type="button" onClick={onOpenWeeklyPlan} className={cn(action, ui.chipSoft)}>
+          周计划
+        </button>
       </div>
     </div>
   );
