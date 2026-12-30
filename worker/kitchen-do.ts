@@ -33,6 +33,7 @@ import {
   type ServerMessage,
   type Snapshot,
 } from "../src/lib/protocol";
+import { hasCartQuantities, placeOrderKey, type CartVersion } from "./order-consistency";
 
 /** dishId → 菜名，只用来拼通知文案和校验 dishId */
 const DISH_NAME = new Map<string, string>(RAW.map((r) => [String(r[0]), r[1]]));
@@ -382,8 +383,10 @@ export class KitchenDO implements DurableObject {
 
     let r: Result;
     try {
-      const seen = await this.env.DB.prepare(`SELECT meal_id AS mealId FROM op_seen WHERE op_id = ?`)
-        .bind(reqId)
+      const seen = await this.env.DB.prepare(
+        `SELECT meal_id AS mealId FROM op_seen WHERE op_id = ? AND kitchen_id = ?`,
+      )
+        .bind(reqId, this.kitchenId)
         .first<{ mealId: string | null }>();
       if (seen) {
         ack({ ok: true, ...(seen.mealId ? { mealId: seen.mealId } : {}) });
@@ -483,6 +486,28 @@ export class KitchenDO implements DurableObject {
     const db = this.env.DB;
     const now = Date.now();
     const userId = who.userId;
+    const marks = items.map(() => "?").join(",");
+    const cartRows = await db
+      .prepare(
+        `SELECT dish_id AS dishId, qty, updated_at AS updatedAt
+           FROM cart_item
+          WHERE kitchen_id = ? AND dish_id IN (${marks})`,
+      )
+      .bind(K, ...items.map((item) => item.dishId))
+      .all<CartVersion>();
+    const cart = cartRows.results ?? [];
+    if (!hasCartQuantities(cart, items))
+      return { ok: false, code: "conflict", reason: "点菜单已变更，已刷新" };
+
+    // reqId 之外再记录一次基于点菜单版本的幂等键，防止两个不同请求重复消费同一份菜。
+    const orderKey = placeOrderKey(K, op.date, op.slot, items, cart);
+    const duplicate = await db
+      .prepare(`SELECT meal_id AS mealId FROM op_seen WHERE op_id = ? AND kitchen_id = ?`)
+      .bind(orderKey, K)
+      .first<{ mealId: string | null }>();
+    if (duplicate)
+      return { ok: true, ...(duplicate.mealId ? { mealId: duplicate.mealId } : {}) };
+
     const targetId = await this.findSlot(op.date, op.slot);
     const mealId = targetId ?? crypto.randomUUID();
 
@@ -519,6 +544,7 @@ export class KitchenDO implements DurableObject {
       );
     }
     stmts.push(this.opSeen(op.reqId, mealId, now));
+    if (orderKey !== op.reqId) stmts.push(this.opSeen(orderKey, mealId, now));
     await db.batch(stmts);
 
     this.notify(who, "下单了", op.date, op.slot, snap.today, items);
@@ -596,6 +622,7 @@ export class KitchenDO implements DurableObject {
           )
           .bind(targetId, orig.row.id),
         db.prepare(`DELETE FROM shopping_done WHERE meal_id = ?`).bind(orig.row.id),
+        db.prepare(`DELETE FROM meal_review WHERE meal_id = ? AND kitchen_id = ?`).bind(orig.row.id, this.kitchenId),
         db.prepare(`DELETE FROM meal_item WHERE meal_id = ?`).bind(orig.row.id),
         db.prepare(`DELETE FROM meal WHERE id = ?`).bind(orig.row.id),
       );
@@ -662,6 +689,7 @@ export class KitchenDO implements DurableObject {
     const stmts: D1PreparedStatement[] = [
       db.prepare(`DELETE FROM meal_item WHERE meal_id = ?`).bind(id),
       db.prepare(`DELETE FROM shopping_done WHERE meal_id = ?`).bind(id),
+      db.prepare(`DELETE FROM meal_review WHERE meal_id = ? AND kitchen_id = ?`).bind(id, this.kitchenId),
       db.prepare(`DELETE FROM meal WHERE id = ? AND kitchen_id = ?`).bind(id, this.kitchenId),
       ...orig.items.map((i) => this.statStmt(i.dishId, -i.qty)),
       this.opSeen(reqId, null, Date.now()),
