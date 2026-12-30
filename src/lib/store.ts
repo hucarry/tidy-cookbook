@@ -4,9 +4,20 @@ import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { normalizeDishId } from "@/data/dishes";
 import { canDelete, useAuth } from "./auth-store";
-import { reconcileCartSnapshot } from "./cart-sync";
+import { reconcileCartSnapshot, withCartId } from "./cart-sync";
 import { mealDayOf } from "./meal-time";
-import type { BoughtMark, CartItem, CartOp, Meal, MealItem, RequestOp, Snapshot } from "./protocol";
+import {
+  applyBoughtChange,
+  type BoughtChange,
+  type BoughtMark,
+  type CartAction,
+  type CartItem,
+  type CartOp,
+  type Meal,
+  type MealItem,
+  type RequestOp,
+  type Snapshot,
+} from "./protocol";
 
 export type { BoughtMark, CartItem, Meal, MealItem, Snapshot };
 /** 点菜单操作（可离线排队），即协议里的 CartOp */
@@ -17,13 +28,7 @@ export type BuyJob = Extract<RequestOp, { type: "buy" }>;
 
 /** 服务端勾选 + 还没确认的本地勾选 = 界面上显示的勾选 */
 function overlayBuys(server: BoughtMark[], jobs: BuyJob[]): BoughtMark[] {
-  let out = server;
-  for (const j of jobs) {
-    const ids = new Set(j.mealIds);
-    out = out.filter((m) => !(m.name === j.name && ids.has(m.mealId)));
-    if (j.done) out = [...out, ...j.mealIds.map((mealId) => ({ mealId, name: j.name }))];
-  }
-  return out;
+  return jobs.reduce<BoughtMark[]>(applyBoughtChange, server);
 }
 
 /** sync.ts 注册进来的发送钩子。store 不反向 import sync，避免循环依赖。 */
@@ -37,11 +42,13 @@ type CartState = {
   today: string;
   /** 点菜单 */
   items: CartItem[];
+  /** 未叠加本地操作的服务端点菜单，供收到回执时重新计算 */
+  serverItems: CartItem[];
   /** 待吃订单（mealDate >= today），随快照实时同步 */
   meals: Meal[];
   /** 买菜清单里已勾选的 (订单, 食材)：服务端为准，叠上本地还没确认的勾选 */
   bought: BoughtMark[];
-  /** 服务端最近一次快照里的勾选 */
+  /** 服务端快照与后续差量合并后的勾选 */
   serverBought: BoughtMark[];
   /** 本地点了、服务端还没确认的勾选。持久化，断网 / 超时都不回滚，联网后继续发 */
   buyQueue: BuyJob[];
@@ -49,7 +56,7 @@ type CartState = {
   stats: Record<string, number>;
   /** 还没送到服务端的操作 */
   outbox: Op[];
-  /** 已发出、等服务端快照确认的操作 */
+  /** 已发出、等服务端按 opId 回执的操作 */
   inflight: Op[];
   onDenied?: (reason: string) => void;
 
@@ -62,10 +69,12 @@ type CartState = {
   count: () => number;
 
   // ── 同步层内部用 ──
-  enqueue: (op: Op) => void;
+  enqueue: (op: CartAction) => void;
   takeOutbox: () => Op[];
   requeueInflight: () => void;
   applySnapshot: (snap: Snapshot) => void;
+  settleCart: (opId: string) => boolean;
+  applyBoughtDelta: (change: BoughtChange) => void;
   /** 勾选 / 取消勾选：同一食材同一批订单只留最新一次 */
   queueBuy: (job: BuyJob) => void;
   /** 服务端确认（或明确拒绝）后移出队列 */
@@ -76,17 +85,18 @@ type CartState = {
 const fixItem = (i: CartItem): CartItem => ({ ...i, dishId: normalizeDishId(i.dishId) });
 
 /** 旧版本把菜品 id 存成拼音 slug，本地缓存里的点菜单和待发操作要转成数字 id */
-const fixOp = (op: Op): Op => {
-  if (op.type === "set") return { ...op, dishId: normalizeDishId(op.dishId) };
-  if (op.type === "removeMany") return { ...op, dishIds: op.dishIds.map(normalizeDishId) };
-  return op;
+const fixOp = (op: CartAction): Op => {
+  const fixed = withCartId(op);
+  if (fixed.type === "set") return { ...fixed, dishId: normalizeDishId(fixed.dishId) };
+  if (fixed.type === "removeMany") return { ...fixed, dishIds: fixed.dishIds.map(normalizeDishId) };
+  return fixed;
 };
 
 /** 只保留点菜单操作；旧版本遗留的 lock / unlock / buy 直接丢弃 */
 const keepCartOps = (ops: unknown): Op[] =>
   (Array.isArray(ops) ? ops : []).filter(
-    (o): o is Op => !!o && (o.type === "set" || o.type === "removeMany" || o.type === "clear"),
-  );
+    (o): o is CartAction => !!o && (o.type === "set" || o.type === "removeMany" || o.type === "clear"),
+  ).map(fixOp);
 
 const keepBuyJobs = (jobs: unknown): BuyJob[] =>
   (Array.isArray(jobs) ? jobs : []).filter(
@@ -106,14 +116,15 @@ export const useCart = create<CartState>()(
   persist(
     (set, get) => {
       /** 本地乐观更新 + 记一笔待发操作 */
-      const emit = (op: Op) => {
-        set((s) => ({ outbox: [...s.outbox, op] }));
+      const emit = (op: CartAction) => {
+        set((s) => ({ outbox: [...s.outbox, withCartId(op)] }));
         sink?.();
       };
 
       return {
         today: mealDayOf(Date.now()),
         items: [],
+        serverItems: [],
         meals: [],
         bought: [],
         serverBought: [],
@@ -192,24 +203,34 @@ export const useCart = create<CartState>()(
         requeueInflight: () =>
           set((s) => ({ outbox: [...s.inflight, ...s.outbox], inflight: [] })),
 
-        /**
-         * 服务端快照只确认已经反映出的操作，未确认的操作继续按顺序重放。
-         * 初次连接可能先收到空快照，不能因此清掉刷新前留下的点菜单。
-         */
+        /** 快照只替换服务端基线，初连、他人操作或主动拉取均不确认本地操作。 */
         applySnapshot: (snap) =>
           set((s) => {
             const serverItems = (snap.items ?? []).map(fixItem);
             const reconciled = reconcileCartSnapshot(serverItems, s.inflight, s.outbox, s.items);
             return {
               today: snap.today || s.today,
+              serverItems,
               items: reconciled.items,
               meals: snap.meals ?? [],
               serverBought: snap.bought ?? [],
               // 本地还没确认的勾选继续叠在上面，快照再旧也不会把刚点的勾选盖回去
               bought: overlayBuys(snap.bought ?? [], s.buyQueue),
               stats: snap.stats ?? s.stats,
-              inflight: reconciled.inflight,
             };
+          }),
+
+        settleCart: (opId) => {
+          const s = get();
+          if (!s.inflight.some((op) => op.opId === opId)) return false;
+          set(reconcileCartSnapshot(s.serverItems, s.inflight, s.outbox, s.items, opId));
+          return true;
+        },
+
+        applyBoughtDelta: (change) =>
+          set((s) => {
+            const serverBought = applyBoughtChange(s.serverBought, change);
+            return { serverBought, bought: overlayBuys(serverBought, s.buyQueue) };
           }),
 
         queueBuy: (job) =>
@@ -266,8 +287,8 @@ export const useCart = create<CartState>()(
             keepBuyJobs(p.buyQueue),
           ),
           stats: p.stats ?? {},
-          outbox: keepCartOps(p.outbox).map(fixOp),
-          inflight: keepCartOps(p.inflight).map(fixOp),
+          outbox: keepCartOps(p.outbox),
+          inflight: keepCartOps(p.inflight),
         };
       },
     },
