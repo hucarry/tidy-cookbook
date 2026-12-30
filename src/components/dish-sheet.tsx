@@ -89,7 +89,7 @@ export function DishSheet() {
                   className="aspect-[16/10] w-full rounded-xl"
                   sizes="(max-width:520px) 100vw, 520px"
                   priority
-                  variant="lg"
+                  variant="detail"
                 />
 
                 <div className="mt-4 flex items-start justify-between gap-3">

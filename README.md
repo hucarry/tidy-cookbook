@@ -285,7 +285,7 @@ pnpm build && pnpm exec wrangler deploy --env eat
   ./scripts/optimize-images.sh
   node scripts/build-image-manifest.mjs
   ```
-  自动生成统一质感的餐盘摄影级配图并优化为 800px WebP 格式。
+  详情保留 800px 宽的 WebP 原图。清单脚本从原图生成 224px 宽的列表图和 512px 宽的抽菜卡片图，按各自内容更新 URL 版本。换图后请一并提交 `public/images/dishes/` 下的图片和 `src/data/images.generated.json`。
 
 ---
 

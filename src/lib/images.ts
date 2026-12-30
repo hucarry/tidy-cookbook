@@ -1,12 +1,3 @@
-import READY from "@/data/images.generated.json";
-
-const withImage = new Set<string>(READY as string[]);
-
-/** 该菜是否已有配图；没有的用分类图标占位 */
-export function hasImage(dishId: string) {
-  return withImage.has(dishId);
-}
-
 /** 已下载并解码完成的图片地址；DishThumb 命中时直接显示，不再走淡入。定长 LRU 防止无界增长 */
 const MAX_DECODED_CACHE = 120;
 const decoded = new Set<string>();
