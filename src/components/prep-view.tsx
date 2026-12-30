@@ -1,13 +1,14 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { useState } from "react";
-import type { Icon } from "@phosphor-icons/react";
+import { ArrowLeft, type Icon } from "@phosphor-icons/react";
 import { motion, useMotionValueEvent, useTransform } from "motion/react";
-import { toast } from "sonner";
 import { getDish } from "@/data/dishes";
 import { catIcon, prepTabIcon, tabIcon } from "@/lib/icons";
 import { dayLabel, shortDate } from "@/lib/meal-time";
 import { deleteMeal } from "@/lib/meal-actions";
+import { confirmPlanSlot, deletePlanSlot, savePlanSlot } from "@/lib/plan-actions";
 import { usePrepUi, type PrepRange, type PrepSeg } from "@/lib/prep-store";
 import type { Meal } from "@/lib/protocol";
 import { useCart } from "@/lib/store";
@@ -20,6 +21,8 @@ import { MealTicket } from "./meal-ticket";
 import { ShoppingList, useShoppingData } from "./shopping-list";
 import { SwipePanels, usePager, type Pager } from "./swipe-panels";
 
+const WeeklyPlanView = dynamic(() => import("./weekly-plan-view").then((m) => m.WeeklyPlanView));
+
 const SEGS: PrepSeg[] = ["dishes", "shop"];
 const RANGES: { key: PrepRange; label: string }[] = [
   { key: "thisWeek", label: "本周" },
@@ -28,12 +31,63 @@ const RANGES: { key: PrepRange; label: string }[] = [
   { key: "date", label: "指定日期" },
 ];
 
+export function PrepView() {
+  const [weeklyOpen, setWeeklyOpen] = useState(false);
+  const openWeeklyPlan = () => {
+    haptic(6);
+    setWeeklyOpen(true);
+  };
+  return weeklyOpen ? (
+    <WeeklyPlanPage onBack={() => setWeeklyOpen(false)} />
+  ) : (
+    <PrepOrders openWeeklyPlan={openWeeklyPlan} />
+  );
+}
+
+/** 周计划使用完整快照，不受备菜分段和日期筛选影响。 */
+function WeeklyPlanPage({ onBack }: { onBack: () => void }) {
+  const today = useCart((s) => s.today);
+  const planSlots = useCart((s) => s.planSlots);
+  const existingMeals = useCart((s) => s.meals);
+
+  return (
+    <>
+      <header className="sticky top-0 z-20 flex items-center gap-2 bg-paper/90 px-4 pt-4 pb-2 backdrop-blur-lg">
+        <button
+          type="button"
+          aria-label="返回备菜"
+          className={cn(ui.iconBtn, "-ml-1.5 text-ink")}
+          onClick={() => {
+            haptic(4);
+            onBack();
+            window.scrollTo({ top: 0, behavior: "instant" });
+          }}
+        >
+          <ArrowLeft size={19} />
+        </button>
+        <h1 className="font-display text-[22px] tracking-wider text-ink">周计划</h1>
+      </header>
+      <WeeklyPlanView
+        today={today}
+        planSlots={planSlots}
+        existingMeals={existingMeals}
+        onSaveSlot={({ items, ...target }) =>
+          !items.length && target.slotId
+            ? deletePlanSlot({ ...target, slotId: target.slotId })
+            : savePlanSlot({ ...target, items })
+        }
+        onConfirmSlot={confirmPlanSlot}
+      />
+    </>
+  );
+}
+
 /**
  * 备菜页：仅显示还未过饭点的订单。两个并排的视图——菜品（一餐一组）和买菜清单，
  * 顶部 iOS 分段控件切换，也可以左右滑动。
  * 订单编辑面板由 tabs-host 全局挂一份，这里只管 openMealEdit。
  */
-export function PrepView() {
+function PrepOrders({ openWeeklyPlan }: { openWeeklyPlan: () => void }) {
   const { upcoming } = useMealsSplit();
   const today = useCart((s) => s.today);
   const seg = usePrepUi((s) => s.seg);
@@ -44,12 +98,6 @@ export function PrepView() {
   const { meals: shown, range, days, date } = shop;
   const hasUpcoming = upcoming.length > 0;
   const dishCount = shown.reduce((n, m) => n + m.items.length, 0);
-
-  // 标题栏和空状态共用入口，接入周计划视图时只需替换这里。
-  const openWeeklyPlan = () => {
-    haptic(6);
-    toast("周计划即将开放");
-  };
 
   const pick = (i: number) => {
     if (i === index) return;

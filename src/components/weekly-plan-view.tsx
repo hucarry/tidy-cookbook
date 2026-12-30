@@ -7,37 +7,29 @@ import { Drawer } from "vaul";
 import { getDish } from "@/data/dishes";
 import { useConfirm } from "@/lib/confirm-store";
 import { prepTabIcon } from "@/lib/icons";
-import { addDays, mealKey, shortDate, slotName, SLOTS, weekdayOf, type Slot } from "@/lib/meal-time";
-import type { Meal } from "@/lib/protocol";
+import { newReqId } from "@/lib/meal-actions";
+import { addDays, isMealOver, mealKey, shortDate, slotName, SLOTS, weekdayOf, type Slot } from "@/lib/meal-time";
+import type { confirmPlanSlot, savePlanSlot } from "@/lib/plan-actions";
+import type { Meal, PlanSlot } from "@/lib/protocol";
 import { buildShoppingList } from "@/lib/shopping";
 import { ui } from "@/lib/ui";
 import { useBackClose } from "@/lib/use-back-close";
+import { useMinuteClock } from "@/lib/use-meals";
 import { cn, haptic } from "@/lib/utils";
 import { DishPickerSheet, QtyStepper, type DraftItem } from "./dish-picker-sheet";
 import { DishThumb } from "./dish-thumb";
 import { GroupCard, GroupRow, GroupSection } from "./grouped-list";
 
-/** 视图只消费快照。正式订单与同餐草稿可以同时存在，按日期和餐别分别查找。 */
-export type WeeklyPlanSlot = {
-  mealDate: string;
-  slot: Slot;
-  rev: number;
-  items: readonly DraftItem[];
-  status?: "draft" | "confirmed";
-};
-
-type SlotRef = { date: string; slot: Slot; rev: number };
-type SlotDraft = SlotRef & { items: DraftItem[] };
-type ActionResult = { ok: boolean; reason?: string } | void;
+type SlotDraft = Omit<Parameters<typeof savePlanSlot>[0], "reqId">;
 
 export type WeeklyPlanViewProps = {
   /** 快照里的餐饮日，按北京时间凌晨 4 点切日。 */
   today: string;
-  planSlots: readonly WeeklyPlanSlot[];
-  existingMeals: readonly Pick<Meal, "mealDate" | "slot">[];
+  planSlots: readonly PlanSlot[];
+  existingMeals: readonly Meal[];
   /** 新建时 rev 为 0，清空时 items 为空数组。 */
-  onSaveSlot: (draft: SlotDraft) => ActionResult | Promise<ActionResult>;
-  onConfirmSlot: (target: SlotRef & { merge: boolean }) => ActionResult | Promise<ActionResult>;
+  onSaveSlot: typeof savePlanSlot;
+  onConfirmSlot: typeof confirmPlanSlot;
 };
 
 const FILTERS = [{ id: "usual", name: "常用" }, ...SLOTS, { id: "all", name: "全部" }] as const;
@@ -55,38 +47,52 @@ export function WeeklyPlanView({
   // 抽屉收起时保留内容做退场动画，每次打开（包括同一餐）重新取快照。
   const [editor, setEditor] = useState<{ seq: number; base: SlotDraft } | null>(null);
   const [placing, setPlacing] = useState<string | null>(null);
+  const confirmIds = useRef(new Map<string, string>());
+  const now = useMinuteClock();
   const monday = addDays(today, week * 7 - ((weekdayOf(today) + 6) % 7));
   const days = Array.from({ length: 7 }, (_, i) => addDays(monday, i));
-  const plans = new Map(planSlots.map((p) => [mealKey(p.mealDate, p.slot), p]));
-  const ordered = new Set(existingMeals.map((m) => mealKey(m.mealDate, m.slot)));
+  const plans = new Map(planSlots.map((p) => [mealKey(p.date, p.slot), p]));
+  // 快照按下单时间、id 排序。同餐多单时和服务端一样，只合入最早的一单。
+  const ordered = new Map<string, Meal>();
+  for (const meal of existingMeals) {
+    const key = mealKey(meal.mealDate, meal.slot);
+    if (!ordered.has(key)) ordered.set(key, meal);
+  }
 
-  const edit = (target: SlotRef, items: readonly DraftItem[]) => {
+  const edit = (date: string, slot: Slot, plan?: PlanSlot) => {
     setEditor((last) => ({
       seq: (last?.seq ?? 0) + 1,
-      base: { ...target, items: items.map(({ dishId, qty }) => ({ dishId, qty })) },
+      base: { date, slot, slotId: plan?.id, rev: plan?.rev ?? 0, items: plan?.items ?? [] },
     }));
   };
 
-  const place = (target: SlotRef, merge: boolean) => {
+  const place = (plan: PlanSlot, existing?: Meal) => {
     if (placing) return;
-    const title = `${shortDate(target.date, today)} · ${slotName(target.slot)}`;
+    const title = `${shortDate(plan.date, today)} · ${slotName(plan.slot)}`;
+    // 确认框打开后即使收到新快照，也只提交当时看到的两个版本。
+    const mergeTarget = existing && { id: existing.id, rev: existing.rev };
+    const target = { slotId: plan.id, rev: plan.rev, mergeTarget };
     const submit = async () => {
-      setPlacing(mealKey(target.date, target.slot));
+      setPlacing(mealKey(plan.date, plan.slot));
       try {
-        const result = await onConfirmSlot({ ...target, merge });
-        if (result && !result.ok) {
+        const key = JSON.stringify(target);
+        const reqId = confirmIds.current.get(key) ?? newReqId();
+        confirmIds.current.set(key, reqId);
+        const result = await onConfirmSlot({ ...target, reqId });
+        if (result.ok || result.code) confirmIds.current.delete(key);
+        if (!result.ok) {
           toast(result.reason ?? "下单失败，请重试");
           return;
         }
         haptic(20);
-        toast(`${title} · ${merge ? "已合入已有订单" : "已下单"}`);
+        toast(`${title} · ${mergeTarget ? "已合入已有订单" : "已下单"}`);
       } catch {
         toast("下单失败，请重试");
       } finally {
         setPlacing(null);
       }
     };
-    if (!merge) return void submit();
+    if (!mergeTarget) return void submit();
     useConfirm.getState().confirm({
       title: `${title}\n已有正式订单`,
       desc: "合入后会保留原订单，同一道菜的份数相加。跳过会保留草稿。",
@@ -159,11 +165,10 @@ export function WeeklyPlanView({
               {slots.map(({ id, name }, i) => {
                 const key = mealKey(date, id);
                 const plan = plans.get(key);
-                const target = { date, slot: id, rev: plan?.rev ?? 0 };
                 const items = plan?.items ?? [];
-                const confirmed = plan?.status === "confirmed";
-                const existing = ordered.has(key);
-                const hasDraft = !confirmed && items.length > 0;
+                const existing = ordered.get(key);
+                const past = isMealOver(date, id, now, today);
+                const hasDraft = items.length > 0;
                 const missing = items.some((item) => !getDish(item.dishId));
                 return (
                   <GroupRow key={key} inset={14} last={i === slots.length - 1}>
@@ -174,18 +179,16 @@ export function WeeklyPlanView({
                     >
                       <div className="flex flex-wrap items-center gap-2">
                         <h3 className="font-display text-[15px] tracking-wide text-ink">{name}</h3>
-                        {(confirmed || existing) && (
-                          <span className="text-[11px] text-brine">
-                            {confirmed ? "已下单" : "已有订单"}
-                          </span>
-                        )}
-                        {!confirmed && (
+                        {existing && <span className="text-[11px] text-brine">已有订单</span>}
+                        {past ? (
+                          <span className="ml-auto text-[12px] text-ink-3">已过饭点</span>
+                        ) : (
                           <>
                             <button
                               type="button"
                               disabled={!!placing}
                               className={cn(ui.chip, ui.chipSoft, "ml-auto px-3")}
-                              onClick={() => edit(target, items)}
+                              onClick={() => edit(date, id, plan)}
                             >
                               {!hasDraft && <Plus size={13} weight="bold" />}
                               {hasDraft ? "编辑" : "选菜"}
@@ -193,7 +196,7 @@ export function WeeklyPlanView({
                             <button
                               type="button"
                               disabled={!hasDraft || !!placing || missing}
-                              onClick={() => place(target, existing)}
+                              onClick={() => plan && place(plan, existing)}
                               className={cn(ui.chip, hasDraft ? ui.chipOn : ui.chipOff, "px-3")}
                             >
                               {placing === key ? "下单中…" : "确认下单"}
@@ -240,13 +243,13 @@ function Estimate({
   start,
   end,
 }: {
-  plans: readonly WeeklyPlanSlot[];
+  plans: readonly PlanSlot[];
   start: string;
   end: string;
 }) {
   const { groups, meals, missing } = useMemo(() => {
     const drafts = plans.filter(
-      (p) => p.mealDate >= start && p.mealDate <= end && p.status !== "confirmed" && p.items.length > 0,
+      (p) => p.date >= start && p.date <= end && p.items.length > 0,
     );
     const items = drafts.flatMap((p) => p.items);
     const rows = items.flatMap(({ dishId, qty }) => {
@@ -306,19 +309,20 @@ function SlotEditor({
   onSave,
 }: {
   base: SlotDraft;
-  live?: WeeklyPlanSlot;
+  live?: PlanSlot;
   today: string;
   onSave: WeeklyPlanViewProps["onSaveSlot"];
 }) {
   const [open, setOpen] = useState(true);
   const [items, setItems] = useState(base.items);
+  const [reqId, setReqId] = useState(newReqId);
   const [picker, setPicker] = useState<"add" | DraftItem | null>(items.length ? null : "add");
   const [saving, setSaving] = useState(false);
   const maxDrag = useRef(0);
   const confirming = useConfirm((s) => !!s.opts);
   const title = `${shortDate(base.date, today)} · ${slotName(base.slot)}`;
   const replace = picker === "add" ? null : picker;
-  const stale = (live?.rev ?? 0) !== base.rev || live?.status === "confirmed";
+  const stale = live?.id !== base.slotId || (live?.rev ?? 0) !== base.rev;
   const dirty =
     items.length !== base.items.length ||
     items.some((it, i) => it.dishId !== base.items[i].dishId || it.qty !== base.items[i].qty);
@@ -341,10 +345,11 @@ function SlotEditor({
   useBackClose(open, close);
 
   const setQty = (dishId: string, qty: number) => {
+    setReqId(newReqId());
     setItems((rows) => {
       if (qty <= 0) return rows.filter((i) => i.dishId !== dishId);
       if (!rows.some((i) => i.dishId === dishId)) return [...rows, { dishId, qty }];
-      return rows.map((i) => (i.dishId === dishId ? { dishId, qty } : i));
+      return rows.map((i) => (i.dishId === dishId ? { ...i, qty } : i));
     });
   };
 
@@ -358,9 +363,10 @@ function SlotEditor({
         toast("合并后超过 99 份，请先减少份数");
         return;
       }
+      setReqId(newReqId());
       setItems(
         items.filter((i) => i.dishId !== dishId)
-          .map((i) => (i.dishId === replace.dishId ? { dishId, qty } : i)),
+          .map((i) => (i.dishId === replace.dishId ? { ...other, dishId, qty } : i)),
       );
     }
     setPicker(null);
@@ -370,8 +376,8 @@ function SlotEditor({
     if (saving || stale || !dirty) return;
     setSaving(true);
     try {
-      const result = await onSave({ ...base, items });
-      if (result && !result.ok) {
+      const result = await onSave({ ...base, reqId, items });
+      if (!result.ok) {
         toast(result.reason ?? "草稿保存失败，请重试");
         return;
       }
