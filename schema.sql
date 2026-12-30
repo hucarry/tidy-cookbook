@@ -1,5 +1,7 @@
--- D1 建表。跑一次：
+-- D1 新建库基线（完整的当前表结构）。新建库只跑一次：
 --   pnpm exec wrangler d1 execute tidy-cookbook --remote --file=./schema.sql
+-- 不要在同一个新库上再跑 migrations/ 下的历史迁移，否则会重复添加已有列。
+-- 已有库升级时不要执行本文件，改为执行尚未应用的 migrations/。
 --
 -- 建完后用 scripts/seed-users.mjs 生成账号（密码自己定，别用示例里的）。
 
