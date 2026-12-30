@@ -21,6 +21,7 @@ import {
 } from "./auth";
 
 import { addDays, diffDays, isMealDate, mealDayOf } from "../src/lib/meal-time";
+import { handleCookingRequest, purgeOrphanMedia } from "./cooking-log";
 import {
   assembleMeals,
   ITEM_COLS,
@@ -35,6 +36,7 @@ export { KitchenDO } from "./kitchen-do";
 
 export interface Env {
   DB: D1Database;
+  COOKING_MEDIA?: R2Bucket;
   KITCHEN: DurableObjectNamespace;
   ASSETS: Fetcher;
   /** Bark 推送地址（wrangler secret），没配就不推 */
@@ -168,6 +170,12 @@ export default {
       }
 
       if (url.pathname === "/api/sync") return connectKitchen(req, env, user);
+
+      if (
+        url.pathname === "/api/cooking-logs" || url.pathname === "/api/cooking-media" ||
+        url.pathname.startsWith("/api/cooking-media/") || url.pathname === "/api/dish-covers" ||
+        url.pathname === "/api/custom-recipes"
+      ) return await handleCookingRequest(req, url, env, user);
 
       if ((url.pathname === "/api/history" || url.pathname === "/api/history/range") && req.method === "GET") {
         const before = parseCursor(url.searchParams.get("before"));
@@ -326,6 +334,8 @@ export default {
   },
   /** 每天北京时间凌晨 4 点（UTC 20:00）：清理过期会话和 op_seen、广播新快照，不碰点菜单 */
   async scheduled(_event, env, ctx) {
+    // R2 暂时不可用时 D1 会保留孤儿照片的键，恢复后可重试。
+    if (env.COOKING_MEDIA) ctx.waitUntil(purgeOrphanMedia(env));
     ctx.waitUntil(
       (async () => {
         // 没人再用的过期会话不会被 resolveSession 碰到，只能在这里清

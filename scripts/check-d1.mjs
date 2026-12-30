@@ -16,6 +16,11 @@ function structure(db) {
       WHERE t.type = 'table' AND col.key = 1
       ORDER BY t.name, i.name, col.seqno
     `).all(),
+    foreignKeys: db.prepare(`
+      SELECT t.name AS tbl, fk.*
+      FROM sqlite_schema t, pragma_foreign_key_list(t.name) fk
+      WHERE t.type = 'table' ORDER BY t.name, fk.id, fk.seq
+    `).all(),
   };
 }
 
@@ -42,11 +47,42 @@ function checkMealPlan(db) {
   db.exec("ROLLBACK TO check_plan; RELEASE check_plan");
 }
 
+function checkCookingLog(db) {
+  db.exec("SAVEPOINT check_log");
+  db.exec(`
+    INSERT INTO kitchen VALUES ('other', '另一厨房', 0);
+    INSERT INTO meal (id, kitchen_id, ordered_by, ordered_at, meal_date, slot, rev, updated_at)
+      VALUES ('cooked', 'main', 'u', 1, '2024-01-02', 3, 1, 1);
+    INSERT INTO cooking_log VALUES ('log', 'main', 'u', NULL, 'cooked', '试菜', 1, 1);
+    INSERT INTO cooking_media VALUES ('photo', 'log', 'main', 'p', 'image/webp', 800, 600, 123, 1);
+    INSERT INTO dish_cover VALUES ('main', '20', 'photo', 'u', 1);
+    INSERT INTO custom_recipe VALUES ('recipe', 'main', 'u', '新菜', '', '[]', '[]', 'photo', 'log', 1);
+  `);
+  assert.throws(() => db.exec("INSERT INTO dish_cover VALUES ('main', '20', 'photo', 'u', 2)"), /UNIQUE/);
+  assert.throws(() => db.exec("INSERT INTO dish_cover VALUES ('other', '20', 'photo', 'u', 2)"), /FOREIGN KEY/);
+  assert.throws(() => db.exec("UPDATE custom_recipe SET kitchen_id = 'other'"), /FOREIGN KEY/);
+  assert.throws(() => db.exec("UPDATE custom_recipe SET steps_json = '{}'"), /CHECK/);
+  assert.throws(() => db.exec("UPDATE cooking_media SET mime = 'image/png'"), /CHECK/);
+  assert.throws(() => db.exec("UPDATE cooking_media SET width = 801"), /CHECK/);
+  db.exec("DELETE FROM meal WHERE id = 'cooked'");
+  assert.equal(db.prepare("SELECT meal_id FROM cooking_log").get().meal_id, null);
+  db.exec("DELETE FROM cooking_log");
+  assert.equal(db.prepare("SELECT log_id FROM cooking_media").get().log_id, null);
+  assert.equal(db.prepare("SELECT source_log_id FROM custom_recipe").get().source_log_id, null);
+  assert.throws(() => db.exec("DELETE FROM cooking_media"), /FOREIGN KEY/);
+  db.exec("DELETE FROM dish_cover");
+  assert.throws(() => db.exec("DELETE FROM cooking_media"), /FOREIGN KEY/);
+  db.exec("DELETE FROM custom_recipe; DELETE FROM cooking_media");
+  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+  db.exec("ROLLBACK TO check_log; RELEASE check_log");
+}
+
 // 新库只执行当前基线，绝不能在此库上重放历史迁移。
 const fresh = new DatabaseSync(":memory:");
 fresh.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
 assert.ok(fresh.prepare("SELECT 1 FROM kitchen WHERE id = 'main'").get());
 checkMealPlan(fresh);
+checkCookingLog(fresh);
 const expected = structure(fresh);
 fresh.close();
 console.log("Fresh database: schema.sql OK");
@@ -79,6 +115,7 @@ legacy.exec(`
 const dir = new URL("../migrations/", import.meta.url);
 const migrations = readdirSync(dir).filter((name) => name.endsWith(".sql")).sort();
 assert.ok(migrations.includes("0010_meal_plan.sql"));
+assert.equal(migrations[10], "0011_cooking_log.sql");
 for (const name of migrations) {
   console.log(`Legacy database: applying ${name}`);
   legacy.exec(readFileSync(new URL(name, dir), "utf8"));
@@ -98,6 +135,7 @@ for (const column of expected.columns) {
 }
 assert.deepEqual(structure(legacy), expected);
 checkMealPlan(legacy);
+checkCookingLog(legacy);
 
 // 验证 0003 的数字菜品 ID、0005 的累计统计和 0006 的餐饮日回填。
 const cart = legacy.prepare("SELECT dish_id, qty FROM cart_item WHERE kitchen_id = 'main'").get();

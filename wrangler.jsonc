@@ -26,6 +26,11 @@
     }
   ],
 
+  // 可选：先创建私有桶再启用此绑定，不开公共域名。未启用时文字记录仍可用，图片接口返回 503。
+  "r2_buckets": [
+    // { "binding": "COOKING_MEDIA", "bucket_name": "tidy-cookbook-cooking-media", "remote": false }
+  ],
+
   "durable_objects": {
     "bindings": [{ "name": "KITCHEN", "class_name": "KitchenDO" }]
   },
@@ -53,6 +58,10 @@
           "database_id": "1d74e1c5-cd50-4d57-89bc-4d17934aeab4",
           "migrations_dir": "migrations"
         }
+      ],
+      // 试用环境使用独立私有桶，不能与自用环境共用。
+      "r2_buckets": [
+        // { "binding": "COOKING_MEDIA", "bucket_name": "tidy-cookbook-eat-cooking-media", "remote": false }
       ],
       "durable_objects": {
         "bindings": [{ "name": "KITCHEN", "class_name": "KitchenDO" }]
