@@ -74,6 +74,12 @@ export function pickableDays(today: string): string[] {
   return [0, 1, 2].map((n) => addDays(today, n));
 }
 
+/** 周计划只允许从餐饮日当天排到下周日，周一换周。 */
+export function planDays(today: string, week: 0 | 1): string[] {
+  const monday = addDays(today, week * 7 - ((weekdayOf(today) + 6) % 7));
+  return Array.from({ length: 7 }, (_, i) => addDays(monday, i)).filter((date) => date >= today);
+}
+
 /**
  * 每餐「算过了」的北京时间钟点（相对当天 0 点，小时）。宵夜到次日凌晨 4 点。
  * 用于默认选餐、订单分组和过饭点后的权限判断。
@@ -99,25 +105,23 @@ export function isMealOver(date: string, slot: number, now: number, today: strin
  * 下单面板的默认选中：从现在往后，第一个还没下过单的餐。
  * - 周一到周五只考虑晚餐，周六日考虑午餐、晚餐；早餐和宵夜从不作默认，只能手选。
  * - taken：已有订单的 'YYYY-MM-DD:slot' 集合。
- * - 都被占了就退回「今天 · 晚餐」。
+ * - 都被占了就选最近还没过饭点的晚餐，可合入已有订单。
  */
 export function defaultPick(
   now: number,
   today: string,
   taken: Set<string>,
 ): { date: string; slot: Slot } {
-  const hour = mealHour(now);
-  for (let n = 0; n <= 2; n++) {
-    const date = addDays(today, n);
+  for (const date of pickableDays(today)) {
     const wd = weekdayOf(date);
     const candidates: Slot[] = wd === 0 || wd === 6 ? [2, 3] : [3];
     for (const slot of candidates) {
-      if (n === 0 && hour >= SLOT_END_HOUR[slot]) continue;
+      if (isMealOver(date, slot, now, today)) continue;
       if (taken.has(mealKey(date, slot))) continue;
       return { date, slot };
     }
   }
-  return { date: today, slot: 3 };
+  return { date: isMealOver(today, 3, now, today) ? addDays(today, 1) : today, slot: 3 };
 }
 
 export const mealKey = (date: string, slot: number) => `${date}:${slot}`;

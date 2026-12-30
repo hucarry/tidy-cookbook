@@ -43,6 +43,7 @@ export function OrderConfirmSheet({
   const today = useCart((s) => s.today);
   const isOwner = useAuth((s) => s.me?.role === "owner");
   const meals = useCart((s) => s.meals);
+  const planSlots = useCart((s) => s.planSlots);
   const syncStatus = useSyncStatus();
   const now = useMinuteClock();
 
@@ -64,6 +65,7 @@ export function OrderConfirmSheet({
 
   // 已有订单的 'YYYY-MM-DD:slot' → 菜数
   const taken = new Map(meals.map((m) => [mealKey(m.mealDate, m.slot), m.items.length]));
+  const drafts = new Map(planSlots?.map((p) => [mealKey(p.date, p.slot), p.items.length]));
 
   const [pick, setPick] = useState<MealPick>(() =>
     defaultPick(now, today, new Set(taken.keys())),
@@ -159,9 +161,15 @@ export function OrderConfirmSheet({
               value={pick}
               onChange={setPick}
               taken={taken}
+              drafts={drafts}
               minDate={isOwner ? undefined : today}
               disabled={loading}
             />
+            {drafts.has(mealKey(pick.date, pick.slot)) && (
+              <p role="status" className="mt-3 rounded-card bg-caramel-soft px-3 py-2 text-[12px] leading-relaxed text-ink-2">
+                这餐已有周计划草稿。本次只下单点菜单中选中的菜，草稿会保留。
+              </p>
+            )}
             <p className="mt-4 text-[11px] text-ink-3">
               本次下单 <span className="tabular-nums text-ink-2">{totalLines}</span> 道菜
             </p>
