@@ -20,10 +20,11 @@ import { canDelete, useAuth } from "@/lib/auth-store";
 import { useConfirm } from "@/lib/confirm-store";
 import { useHistory } from "@/lib/history-store";
 import { deleteMeal, newReqId, saveMeal } from "@/lib/meal-actions";
-import { dayLabel, mealKey, mealTitle, shortDate, slotName, type Slot } from "@/lib/meal-time";
+import { dayLabel, isMealOver, mealKey, mealTitle, shortDate, slotName, type Slot } from "@/lib/meal-time";
 import type { Meal } from "@/lib/protocol";
 import { useCart } from "@/lib/store";
-import { useSyncStatus } from "@/lib/sync";
+import { getSyncStatus, useSyncStatus } from "@/lib/sync";
+import { useMinuteClock } from "@/lib/use-meals";
 import { ui } from "@/lib/ui";
 import { cn, haptic } from "@/lib/utils";
 import { DishThumb } from "./dish-thumb";
@@ -54,13 +55,13 @@ export const useMealEdit = create<EditStore>((set) => ({
 }));
 
 /**
- * 打开订单编辑面板。已吃订单（就餐日期早于今天）只有 owner 能改，其他人调用会被拦下。
+ * 打开订单编辑面板。已过饭点的订单只有 owner 能改。
  * 返回是否真的打开了。
  */
 export function openMealEdit(meal: Meal): boolean {
   const today = useCart.getState().today;
-  if (meal.mealDate < today && !canDelete(useAuth.getState().me)) {
-    toast("以前的订单只有 rui 和 hui 能改");
+  if (!canDelete(useAuth.getState().me) && isMealOver(meal.mealDate, meal.slot, Date.now(), today)) {
+    toast("已过饭点，只有主人能修改订单");
     return false;
   }
   useMealEdit.getState().open(meal);
@@ -123,6 +124,7 @@ function EditContent({
   const confirm = useConfirm((s) => s.confirm);
   const confirmOpen = useConfirm((s) => !!s.opts);
   const online = useSyncStatus() === "online";
+  const now = useMinuteClock();
   // 过去的日期只有 owner 能选
   const isOwner = useAuth((s) => canDelete(s.me));
 
@@ -146,6 +148,8 @@ function EditContent({
 
   const dirty = useMemo(() => isChanged(base, draft), [base, draft]);
   const empty = draft.items.length === 0;
+  const sourcePast = !isOwner && isMealOver(base.date, base.slot, now, today);
+  const targetPast = !isOwner && !empty && isMealOver(draft.date, draft.slot, now, today);
   // 菜删光了就没有可管理的了
   const selecting = managing && !empty;
 
@@ -267,6 +271,10 @@ function EditContent({
 
   // ── 保存 / 删除 ──
   const doDelete = async () => {
+    if (getSyncStatus() !== "online") {
+      toast("离线中，联网后才能删除");
+      return;
+    }
     setSaving(true);
     const ack = await deleteMeal({ mealId: base.id, date: base.date });
     setSaving(false);
@@ -279,7 +287,7 @@ function EditContent({
   };
 
   const askDelete = () => {
-    if (saving || !online) return;
+    if (saving || !online || sourcePast) return;
     confirm({
       title: `删除\n${originTitle}？`,
       desc: "删除后无法恢复",
@@ -289,7 +297,7 @@ function EditContent({
   };
 
   const doSave = async () => {
-    if (saving || !online) return;
+    if (saving || !online || sourcePast || targetPast) return;
     if (empty) {
       askDelete();
       return;
@@ -316,7 +324,7 @@ function EditContent({
     }
   };
 
-  const saveDisabled = saving || !online || stale || gone || (!empty && !dirty);
+  const saveDisabled = saving || !online || sourcePast || targetPast || stale || gone || (!empty && !dirty);
 
   return (
     <Drawer.Root
@@ -404,7 +412,11 @@ function EditContent({
                 onChange={pickTime}
                 disabled={saving}
               />
-              {target && (
+              {sourcePast || targetPast ? (
+                <p className="mt-2 px-1 text-[11.5px] text-chili">
+                  {sourcePast ? "已过饭点，只有主人能修改订单" : "已过饭点，请选择其他餐次"}
+                </p>
+              ) : target && (
                 <p className="mt-2 flex items-start gap-1.5 px-1 text-[11.5px] leading-relaxed text-brine">
                   <ArrowsMerge size={14} weight="bold" className="mt-0.5 shrink-0" />
                   <span>{mergeHint}</span>

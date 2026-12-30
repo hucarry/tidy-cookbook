@@ -76,7 +76,7 @@ export function pickableDays(today: string): string[] {
 
 /**
  * 每餐「算过了」的北京时间钟点（相对当天 0 点，小时）。宵夜到次日凌晨 4 点。
- * 只用于挑默认值，不限制选择 —— 选过去的餐就是补录。
+ * 用于默认选餐、订单分组和过饭点后的权限判断。
  */
 const SLOT_END_HOUR: Record<Slot, number> = { 1: 10, 2: 14, 3: 21, 4: 28 };
 
@@ -87,7 +87,7 @@ function mealHour(now: number): number {
 
 /**
  * 这一顿是否已经过了饭点（早餐 10 点、午餐 14 点、晚餐 21 点、宵夜次日 4 点）。
- * 过了饭点的订单从备菜页挪到订单页；只影响显示位置，服务端仍按日期判断能不能改。
+ * 过了饭点的订单从备菜页挪到订单页，只有 owner 能补录、编辑或删除。
  */
 export function isMealOver(date: string, slot: number, now: number, today: string): boolean {
   if (date < today) return true;

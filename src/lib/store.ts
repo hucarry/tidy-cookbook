@@ -3,7 +3,7 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { normalizeDishId } from "@/data/dishes";
-import { useAuth } from "./auth-store";
+import { canDelete, useAuth } from "./auth-store";
 import { reconcileCartSnapshot } from "./cart-sync";
 import { mealDayOf } from "./meal-time";
 import type { BoughtMark, CartItem, CartOp, Meal, MealItem, RequestOp, Snapshot } from "./protocol";
@@ -161,11 +161,13 @@ export const useCart = create<CartState>()(
         },
 
         removeMany: (ids) => {
+          if (!canDelete(useAuth.getState().me) || !ids.length) return;
           set((s) => ({ items: s.items.filter((i) => !ids.includes(i.dishId)) }));
           emit({ type: "removeMany", dishIds: ids, ts: Date.now() });
         },
 
         clear: () => {
+          if (!canDelete(useAuth.getState().me)) return;
           set({ items: [] });
           emit({ type: "clear", ts: Date.now() });
         },
@@ -180,8 +182,10 @@ export const useCart = create<CartState>()(
         takeOutbox: () => {
           const { outbox, inflight } = get();
           if (!outbox.length) return [];
-          set({ outbox: [], inflight: [...inflight, ...outbox] });
-          return outbox;
+          // 旧版访客可能已经排队了批删。若继续重放，被拒绝的操作会一直覆盖服务端快照。
+          const allowed = canDelete(useAuth.getState().me) ? outbox : outbox.filter((op) => op.type === "set");
+          set({ outbox: [], inflight: [...inflight, ...allowed] });
+          return allowed;
         },
 
         /** 连接断了，把没确认的放回队首重试 */

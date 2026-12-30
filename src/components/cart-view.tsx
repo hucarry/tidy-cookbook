@@ -5,7 +5,6 @@ import {
   BookOpen,
   Check,
   CookingPot,
-  Knife,
   PencilSimple,
   Sparkle,
   Trash,
@@ -17,6 +16,7 @@ import { categories, getDish } from "@/data/dishes";
 import type { CategoryId } from "@/data/types";
 import { useCart } from "@/lib/store";
 import { useTabs } from "@/lib/tab-store";
+import { tabIcon } from "@/lib/icons";
 import { catTheme } from "@/lib/theme";
 import { useDishSheet } from "@/lib/ui-store";
 import { ui } from "@/lib/ui";
@@ -30,19 +30,21 @@ import { CUSTOM_CONFIGS, formatCustomSummary } from "@/data/custom-options";
 import { useCustomStore } from "@/lib/custom-store";
 import { useCustomModal } from "@/lib/custom-modal-store";
 import { OrderConfirmSheet } from "./order-confirm-sheet";
-import { mealDayOf, mealTitle, type Slot } from "@/lib/meal-time";
+import { isMealOver, mealDayOf, mealTitle, type Slot } from "@/lib/meal-time";
+import { useMinuteClock } from "@/lib/use-meals";
 import { canDelete, useAuth } from "@/lib/auth-store";
 
 export function CartView() {
   const items = useCart((s) => s.items);
   const today = useCart((s) => s.today);
+  const now = useMinuteClock();
   const removeMany = useCart((s) => s.removeMany);
   const clear = useCart((s) => s.clear);
   const openSheet = useDishSheet((s) => s.open);
   const openCustom = useCustomModal((s) => s.open);
   const getChoice = useCustomStore((s) => s.getChoice);
   const confirm = useConfirm((s) => s.confirm);
-  const me = useAuth((s) => s.me);
+  const isOwner = useAuth((s) => canDelete(s.me));
 
   const [selecting, setSelecting] = useState(false);
   const [selectedIds, setPicked] = useState<string[]>([]);
@@ -105,6 +107,9 @@ export function CartView() {
   }
 
   if (rows.length === 0) {
+    const finished = lastOrder && isMealOver(lastOrder.date, lastOrder.slot, now, today);
+    const destination = finished ? "history" : "prep";
+    const DestinationIcon = tabIcon[destination];
     // 空状态与备菜页同一版式：左上角页面标题，内容在剩余区域居中
     return (
       <div className="flex min-h-[calc(100dvh-3.5rem-env(safe-area-inset-bottom))] flex-col px-4 pt-4">
@@ -118,19 +123,19 @@ export function CartView() {
                 已下单：{mealTitle(lastOrder.date, lastOrder.slot, today)} · {lastOrder.count} 道
               </p>
               <p className="mt-2 text-[12.5px] leading-relaxed text-ink-3">
-                菜品已加入备菜，可查看买菜清单和配料
+                {finished ? "已补录，可在订单页查看" : "菜品已加入备菜，可查看买菜清单和配料"}
               </p>
               <div className="mt-6 flex items-center gap-2.5">
                 <button
                   type="button"
                   onClick={() => {
                     haptic(6);
-                    setActiveTab("prep");
+                    setActiveTab(destination);
                   }}
                   className="flex items-center gap-1.5 rounded-full bg-accent px-5 py-2.5 text-[13px] text-white transition active:scale-[0.97]"
                 >
-                  <Knife size={15} weight="regular" />
-                  去备菜
+                  <DestinationIcon size={15} weight="regular" />
+                  {finished ? "去订单" : "去备菜"}
                 </button>
                 <button
                   type="button"
@@ -224,7 +229,7 @@ export function CartView() {
         {isStale && (
           <div className="mt-2.5 flex items-center justify-between rounded-lg bg-paper-2 px-3 py-2 text-[11.5px] text-ink-2">
             <span>这些菜是 {staleDateText} 加的</span>
-            {canDelete(me) && (
+            {isOwner && (
               <button
                 type="button"
                 onClick={() => {
@@ -234,6 +239,7 @@ export function CartView() {
                     confirmText: "清空",
                     danger: true,
                     onConfirm: () => {
+                      if (!canDelete(useAuth.getState().me)) return;
                       clear();
                       toast("点菜单已清空");
                     },
@@ -377,32 +383,35 @@ export function CartView() {
             >
               {picked.length === rows.length ? "取消全选" : "全选"}
             </button>
-            <button
-              type="button"
-              disabled={picked.length === 0}
-              onClick={() => {
-                const names = picked
-                  .map((id) => rows.find((r) => r.dish.id === id)?.dish.name)
-                  .filter(Boolean)
-                  .join("、");
-                confirm({
-                  title: `删除选中的 ${picked.length} 道菜？`,
-                  desc: names.length > 40 ? `${names.slice(0, 40)}…` : names,
-                  confirmText: "删除",
-                  danger: true,
-                  onConfirm: () => {
-                    removeMany(picked);
-                    toast(`已删除 ${picked.length} 道`);
-                    setPicked([]);
-                    setSelecting(false);
-                  },
-                });
-              }}
-              className="flex h-12 flex-1 items-center justify-center gap-1.5 rounded-full border border-chili/25 bg-card text-[13px] text-chili transition active:scale-[0.97] disabled:opacity-40"
-            >
-              <Trash size={14} weight="regular" />
-              删除 {picked.length > 0 && <span className="tabular-nums">{picked.length}</span>}
-            </button>
+            {isOwner && (
+              <button
+                type="button"
+                disabled={picked.length === 0}
+                onClick={() => {
+                  const names = picked
+                    .map((id) => rows.find((r) => r.dish.id === id)?.dish.name)
+                    .filter(Boolean)
+                    .join("、");
+                  confirm({
+                    title: `删除选中的 ${picked.length} 道菜？`,
+                    desc: names.length > 40 ? `${names.slice(0, 40)}…` : names,
+                    confirmText: "删除",
+                    danger: true,
+                    onConfirm: () => {
+                      if (!canDelete(useAuth.getState().me)) return;
+                      removeMany(picked);
+                      toast(`已删除 ${picked.length} 道`);
+                      setPicked([]);
+                      setSelecting(false);
+                    },
+                  });
+                }}
+                className="flex h-12 flex-1 items-center justify-center gap-1.5 rounded-full border border-chili/25 bg-card text-[13px] text-chili transition active:scale-[0.97] disabled:opacity-40"
+              >
+                <Trash size={14} weight="regular" />
+                删除 {picked.length > 0 && <span className="tabular-nums">{picked.length}</span>}
+              </button>
+            )}
             <button
               type="button"
               disabled={picked.length === 0}
