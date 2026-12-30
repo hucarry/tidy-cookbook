@@ -9,6 +9,7 @@ import { toast } from "sonner";
 import { getDish } from "@/data/dishes";
 import { canDelete, useAuth } from "@/lib/auth-store";
 import { useConfirm } from "@/lib/confirm-store";
+import { deleteMeal } from "@/lib/meal-actions";
 import { addDays } from "@/lib/meal-time";
 import {
   RANGE_OPTIONS,
@@ -500,7 +501,6 @@ function HistoryTabPane({
 }
 
 function MealCard({ meal, canDelete: allowed }: { meal: Meal; canDelete: boolean }) {
-  const removeMeal = useHistory((s) => s.remove);
   const add = useCart((s) => s.add);
 
   const again = useGuard(() => {
@@ -514,7 +514,7 @@ function MealCard({ meal, canDelete: allowed }: { meal: Meal; canDelete: boolean
     <MealTicket
       meal={meal}
       enableReview={true}
-      onDelete={allowed ? () => removeMeal(meal.id) : undefined}
+      onDelete={allowed ? async () => (await deleteMeal(meal)).ok : undefined}
       againAction={
         <button type="button" onClick={again} className={cn(ui.chip, ui.chipSoft)}>
           <ArrowCounterClockwise size={12} weight="bold" />

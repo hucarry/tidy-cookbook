@@ -129,29 +129,90 @@ test("勾选差量保留本地队列，忽略过期消息，缺失序号时只�
   sync.disconnect();
 });
 
-test("订单卡片离线禁删，确认框打开后掉线也不执行删除", (t) => {
-  let status = "offline";
-  let confirm;
+function deleteCard(t, request, cart = { today: date }) {
+  let status = "online", confirm;
+  const sync = { request, getSyncStatus: () => status, useSyncStatus: () => status };
+  const history = { removeFromCache: t.mock.fn(), invalidateAll: t.mock.fn() };
+  const actions = load("../src/lib/meal-actions.ts", {
+    "./sync": sync,
+    "./history-store": { useHistory: { getState: () => history } },
+    "./store": { useCart: { getState: () => cart } },
+  });
+  const toast = t.mock.fn();
   const { MealCardActions } = load("../src/components/meal-card-actions.tsx", {
     "react/jsx-runtime": jsx,
     "@phosphor-icons/react": { PencilSimple: "i", Trash: "i" },
-    "@/lib/sync": { getSyncStatus: () => status, useSyncStatus: () => status },
+    "@/lib/sync": sync, "@/lib/meal-actions": actions,
     "@/lib/confirm-store": { useConfirm: () => (opts) => { confirm = opts.onConfirm; } },
-    sonner: { toast() {} },
+    sonner: { toast },
   });
   const onDelete = t.mock.fn(async () => true);
-  const remove = () => MealCardActions({ title: "午餐", onDelete }).props.children[1].props;
-  assert.equal(remove().disabled, true);
-  status = "online";
-  assert.equal(remove().disabled, false);
-  remove().onClick();
-  status = "offline";
-  confirm();
-  assert.equal(onDelete.mock.callCount(), 0);
+  const remove = (meal) => MealCardActions({ meal, title: "午餐", onDelete }).props.children[1].props;
+  return { remove, confirm: () => confirm(), setStatus: (s) => { status = s; }, onDelete, toast, actions, history };
+}
+
+test("订单卡片离线禁删，确认框打开后掉线也不执行删除", (t) => {
+  const request = t.mock.fn();
+  const card = deleteCard(t, request);
+  const meal = { id: "lunch", mealDate: date, slot: 2, rev: 1 };
+  card.setStatus("offline");
+  assert.equal(card.remove(meal).disabled, true);
+  card.setStatus("online");
+  assert.equal(card.remove(meal).disabled, false);
+  card.remove(meal).onClick();
+  card.setStatus("offline");
+  card.confirm();
+  assert.equal(card.onDelete.mock.callCount(), 0);
+  assert.equal(request.mock.callCount(), 0);
 });
 
 const order = { type: "placeOrder", reqId: "order", date, slot: 2, items: [line("1")] };
 const save = { type: "saveMeal", reqId: "save", mealId: "lunch", rev: 1, date, slot: 2 };
+
+test("删除确认锁定打开时的版本，他人改单后旧确认返回冲突，重新确认才删除", async (t) => {
+  const { send, marks, restart } = kitchen(t);
+  const cart = await send({ type: "pull" });
+  const lunch = () => cart.meals.find((m) => m.id === "lunch");
+  const request = t.mock.fn((op) => send(op));
+  const card = deleteCard(t, request, cart);
+  card.remove(lunch()).onClick();
+  assert.equal((await send({ ...save, items: [line("1", 2), line("2")] })).ok, true);
+  Object.assign(cart, await send({ type: "pull" }));
+  assert.equal(lunch().rev, 2);
+  const bought = marks("lunch");
+  await card.confirm();
+  assert.equal(card.onDelete.mock.callCount(), 0);
+  const [first] = request.mock.calls;
+  const { reqId, ...op } = first.arguments[0];
+  assert.ok(reqId);
+  assert.deepEqual(op, { type: "saveMeal", mealId: "lunch", date, slot: 2, rev: 1, items: [] });
+  assert.equal((await first.result).code, "conflict");
+  restart();
+  assert.deepEqual((await send({ type: "pull" })).meals, cart.meals);
+  assert.deepEqual(marks("lunch"), bought);
+  assert.match(card.toast.mock.calls.at(-1).arguments[0], /已被修改/);
+
+  card.remove(lunch()).onClick();
+  await card.confirm();
+  assert.equal(request.mock.callCount(), 2);
+  assert.equal(request.mock.calls[1].arguments[0].rev, 2);
+  assert.equal((await request.mock.calls[1].result).ok, true);
+  assert.equal((await send({ type: "pull" })).meals.some((m) => m.id === "lunch"), false);
+  assert.deepEqual(marks("lunch"), []);
+});
+
+test("缺少版本时不发请求，历史订单冲突只刷新，确认成功才移出缓存", async (t) => {
+  const meal = { id: "past", mealDate: "2026-12-29", slot: 2, rev: 1 };
+  const request = t.mock.fn(async (op) => op.rev === 2 ? { ok: true } : { ok: false, code: "conflict" });
+  const { actions, history } = deleteCard(t, request, { today: date, meals: [{ ...meal, rev: 2 }] });
+  assert.equal((await actions.deleteMeal({ mealId: meal.id, date: meal.mealDate })).ok, false);
+  assert.equal(request.mock.callCount(), 0);
+  assert.equal((await actions.deleteMeal(meal)).code, "conflict");
+  assert.equal(history.invalidateAll.mock.callCount(), 1);
+  assert.equal(history.removeFromCache.mock.callCount(), 0);
+  assert.equal((await actions.deleteMeal({ ...meal, rev: 2 })).ok, true);
+  assert.deepEqual(history.removeFromCache.mock.calls[0].arguments, [meal.id]);
+});
 
 test("同一菜品快照重试复用请求号，换日期或餐次分配新号", async () => {
   let pick, submit, seq = 0;

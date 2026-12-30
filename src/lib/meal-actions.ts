@@ -8,6 +8,7 @@
 import { toast } from "sonner";
 import { useHistory } from "./history-store";
 import type { Slot } from "./meal-time";
+import type { Meal } from "./protocol";
 import { useCart } from "./store";
 import { getSyncStatus, onSyncStatus, request, type Ack } from "./sync";
 
@@ -54,22 +55,36 @@ export async function saveMeal(p: {
 }): Promise<Ack> {
   const { fromDate, ...op } = p;
   const ack = await request({ type: "saveMeal", ...op });
-  if (ack.ok) refreshIfPast(p.date, fromDate);
+  if (!p.items.length && p.date < useCart.getState().today) {
+    // 历史订单不在实时快照里。确认删除后再移除，冲突或结果不明则重拉。
+    const history = useHistory.getState();
+    if (ack.ok || ack.code === "not_found") history.removeFromCache(p.mealId);
+    else if (ack.code === "conflict" || !ack.code) void history.invalidateAll();
+  } else if (ack.ok) {
+    refreshIfPast(p.date, fromDate);
+  }
   return ack;
 }
 
-/** 删订单。date：订单的就餐日期，已吃订单（早于今天）删完会刷新历史页 */
-export async function deleteMeal(p: {
-  reqId?: string;
-  mealId: string;
-  date?: string;
-}): Promise<Ack> {
-  const ack = await request({
-    type: "deleteMeal",
-    reqId: p.reqId ?? newReqId(),
-    mealId: p.mealId,
+type DeleteTarget = Pick<Meal, "id" | "mealDate" | "slot" | "rev">;
+
+/** 只删除确认时看到的版本。旧卡片回调没有版本，不能用实时快照补齐。 */
+export async function deleteMeal(
+  target: DeleteTarget | { mealId: string; date: string },
+  reqId = newReqId(),
+): Promise<Ack> {
+  if (!("rev" in target) || !Number.isInteger(target.rev)) {
+    return { ok: false, code: "conflict", reason: "请刷新订单后重新确认删除" };
+  }
+  const ack = await saveMeal({
+    reqId,
+    mealId: target.id,
+    rev: target.rev,
+    date: target.mealDate,
+    slot: target.slot,
+    items: [],
   });
-  if (ack.ok) refreshIfPast(p.date);
+  if (ack.code === "conflict") return { ...ack, reason: "订单已被修改，未删除" };
   return ack;
 }
 
