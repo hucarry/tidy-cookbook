@@ -1,98 +1,96 @@
-# 点菜单 → 下单 → 历史订单：改版规格
+# 点菜单、下单、备菜与订单
 
-本文是这次改版的唯一需求来源。共享约定已写好，不要改动它们的语义：
+本文记录当前代码已经提供的行为，并集中列出还需要产品决定的差异。涉及日期和同步协议时，以 `src/lib/meal-time.ts`、`src/lib/protocol.ts` 与当前组件实现为准。
 
-- `src/lib/meal-time.ts`：就餐日期、餐别、切日、默认值规则
-- `src/lib/protocol.ts`：前后端同步协议与数据类型
+## 名词
 
-## 名词（只用这几个，不要造新词）
+- **点菜单**。全家共用的一份待选菜，服务端表为 `cart_item`。
+- **订单**。下单后生成的一张「日期 + 用餐」记录，服务端表为 `meal` 与 `meal_item`。
+- **备菜**。展示当前餐饮日尚未过饭点的订单，并提供对应买菜清单。
+- **买菜清单**。只合并备菜当前筛选结果中的订单食材。
 
-- **点菜单**：全家共用一份，正在挑的菜（原有概念，表 `cart_item`）。
-- **订单**：下单后生成，一个「日期 + 餐别」一张（表 `meal` + `meal_item`）。
-  - 就餐日期 >= 今天的订单在「备菜」页（代码里叫 upcoming / pending）；早于今天的在「订单」页（原「历史」页）。
-- **买菜清单**：只汇总备菜页里那些订单的食材，在备菜页。
+服务端把北京时间凌晨 4 点作为餐饮日切换点。凌晨 1 点的宵夜仍算前一天。前端使用快照里的 `today`，不会用本机时钟替代服务端日期。
 
-### 界面文案禁用词
+界面文案目前使用「抽菜、菜单、点菜单、备菜、订单」五个底栏入口。代码和协议仍会使用 `pending`、`history`、`slot` 等英文或旧名称，界面不直接展示这些名称。
 
-界面上**不许出现「待吃」「已吃」「餐别」**（早午晚宵夜这一项的标签叫「用餐」）（代码注释、变量名可以用）。替代说法：
-- 备菜页概要：「明天要做 2 餐 · 7 道 · 还差 5 样没买」
-- 备菜页空状态：「还没有要做的菜」
-- 订单页顶部提示：「还有 2 餐没做，去备菜看看」
-- 权限提示：「以前的订单只有 rui 和 hui 能改」
+## 当前页面行为
 
-## 页面（最终）
+### 底栏
 
-底栏 5 个 tab：抽菜 `/` · 菜单 `/menu/` · 点菜单 `/cart/` · 备菜 `/prep/`（新，图标 Knife，角标 = 要做的餐数）· 订单 `/history/`（原「历史」，图标 Receipt）。
+底栏有五个入口。抽菜 `/`、菜单 `/menu/`、点菜单 `/cart/`、备菜 `/prep/`、订单 `/history/`。备菜角标是尚未过饭点的订单数，点菜单角标是点菜单份数。
 
-**备菜页**（后厨挂单风格，延续订单页小票的虚线 / 宋体语言，不加新颜色）：
-1. 标题「备菜」+ 概要一行。
-2. 日期筛选胶囊（全部 / 今天 / 明天 / 后天，只列有订单的天；只有一天时不显示），默认最近要做的那天，吸顶；同时作用于两种视图。
-3. 分段切换「要做的菜 N」/「买菜清单 已买/总数」，记住上次选择（localStorage）。
-4. 要做的菜：一餐一张挂单，按日期、餐别排序。单头「5/17 周六 · 午餐」（mealTitle）+「修改」；菜行：缩略图、菜名、份数、辣度，点菜名打开菜品详情；单尾「hui 点的 · 3 道」。
-5. 买菜清单：主料 / 辅料分组；勾过的沉到组底；「用于 2 道」可展开看是哪几道哪几餐；顶部细进度条「已买 7 / 12」，买齐显示「都买齐了」；调料默认收起，「调料 · 9 样，出门前看一眼家里还有没有」；保留复制。
-6. 空状态「还没有要做的菜」+「去点菜」。
+### 备菜页
 
-**订单页**：只放以前的订单（`/api/history`）；顶部一行「还有 N 餐没做，去备菜看看」（N=0 不显示）；卡片「修改」仅 owner。
+1. 顶部显示当前筛选下的餐数和菜品数。
+2. 视图分为「菜品」与「买菜清单」，选择结果保存到浏览器的 `prep-ui` localStorage，下次打开继续使用。
+3. 有两个或更多就餐日期时才显示日期胶囊。胶囊包含「全部」和实际存在的日期，默认选择最近日期。日期筛选同时作用于两个视图。
+4. 菜品视图按日期、用餐排序，每餐一张订单小票。小票显示 `mealTitle`、下单人、时间、菜品缩略图、菜名、份数和编辑/删除入口。点菜名打开菜品详情。
+5. 买菜清单按主料、辅料、调料分组，合并同名食材并按份数换算数量。勾选只改变勾选圈与删除线，行的位置不会移动。食材来源直接显示在行内，来源较多时折叠成「等 N 道」文字，不提供展开面板。所有分组默认显示，调料没有单独的收起状态。顶部显示已买数量、总数量和复制按钮，买齐后显示「都买齐了」。
+6. 没有尚未过饭点的订单时，当前实现显示「大厨摸鱼中」和「快去下单吧，大厨随时火力全开！」，并提供「去下单」按钮。
 
-## 规则
+### 订单页
 
-1. 去掉锁单：没有 locked / 重新编辑 / 下一餐。点菜单随时可改。
-2. 下单：点菜单底部「下单」→ 弹出确认面板：菜名摘要 + 两行单选按钮
-   - 标题「确认用餐时间」；第一行日期：今天 / 明天 / 后天（`pickableDays`），每个按钮下标具体日期（`shortDate`）
-   - 第二行餐别：早餐 / 午餐 / 晚餐 / 宵夜
-   - 默认选中 `defaultPick`；所选那一餐已有订单时提示「X 已有一单，会合并进去」
-   - 下单不能选过去的日子。忘了下单：先按今天下单，再由主人在订单里改日期
-   - 确认后：发 `placeOrder`（带面板里看到的 items），等 ack；成功则这些菜从点菜单移走
-3. 同一「日期 + 餐别」最多一张订单，再下单就合并（份数相加，addedBy 保留第一个点的人）。
-4. 编辑订单：点订单卡片上的「修改」打开编辑面板
-   - 日期用手机自带日期选择器，任意日期（往后最多 30 天，过去的日子只有 owner）；用餐四个按钮常驻、加减份数、删菜、删除订单
-   - 「＋ 加菜」打开独立的全屏选菜弹窗（搜索 + 分类），加的菜只进这张订单的编辑草稿，不碰点菜单
-   - 所有改动只在面板内生效，点「保存」发一次 `saveMeal`（整单 + rev），等 ack
-   - ack.code === "conflict" → 提示「刚被改过，已刷新」并关闭面板
-   - 改到已有订单的另一餐 → 保存前提示会合并
-   - 有未保存改动时关闭要确认
-5. 权限：待吃订单所有人可改可删；已吃订单只有 owner 可改可删。下单（含补录）所有人可以。
-6. 订单类操作（placeOrder / saveMeal / deleteMeal / buy）必须在线，离线时按钮置灰并提示「离线中」。
-   点菜单的 set / removeMany / clear 仍走离线队列。
-7. 凌晨 4 点定时任务：不再碰点菜单；只清理过期 op_seen、广播新快照（today 变了，昨天的订单离开「待吃」）。
-8. 点菜单里的菜加入时间早于今天时，顶部提示「这几道是 5/16 放的」+ 清空按钮。
-9. Bark 推送：下单、修改/删除待吃订单时推，标题带 `mealTitle`。改已吃订单不推。
-10. 「点过 X 次」（dish_stat）：下单加；改单按差值加减；删单减；合并不变。与订单写入同一 batch。
+订单页把两类数据拼在一起。实时快照中今天已经过饭点的订单排在最上面，早于今天的订单由 `/api/history` 分页加载。顶部有四个范围胶囊，分别是「全部」「近 3 个月」「近 1 个月」「近 7 天」。非「全部」范围通过 `since` 传给历史接口，触底后继续按游标加载。全部范围额外显示下厨热力图。
 
-## 数据库（migrations/0006_meal_slots.sql）
+「今天」的餐次是否已经过饭点只影响页面分组，不会改变服务端日期。订单页每次切入时会静默刷新已经打开过的范围。订单卡片显示评价和「再点一次」，编辑/删除图标只给有权限的订单显示。
 
-```sql
-ALTER TABLE meal ADD COLUMN meal_date  TEXT;
-ALTER TABLE meal ADD COLUMN slot       INTEGER;
-ALTER TABLE meal ADD COLUMN rev        INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE meal ADD COLUMN updated_at INTEGER;
-UPDATE meal SET meal_date = date((ordered_at/1000) + 4*3600, 'unixepoch'),
-                slot = 3, updated_at = ordered_at WHERE meal_date IS NULL;
-CREATE INDEX IF NOT EXISTS idx_meal_day ON meal(kitchen_id, meal_date DESC, slot DESC);
-DROP TABLE IF EXISTS shopping_done;
-CREATE TABLE shopping_done (kitchen_id TEXT NOT NULL, meal_id TEXT NOT NULL, name TEXT NOT NULL,
-  updated_at INTEGER NOT NULL, PRIMARY KEY (meal_id, name));
-CREATE TABLE IF NOT EXISTS op_seen (op_id TEXT PRIMARY KEY, kitchen_id TEXT NOT NULL,
-  meal_id TEXT, at INTEGER NOT NULL);
-```
+## 下单与编辑
 
-（`+8h-4h = +4h`：北京时间减去 4 点切日。）同一餐唯一由 Durable Object 保证，不建唯一索引（旧数据同一天可能有多条晚餐）。`cart_state` 保留不用。
+点菜单没有 `locked`、重新编辑或下一餐状态，随时可以继续添加、修改或清空。
 
-## 模块分工
+1. 点菜单底部的「下单」打开「选择用餐时间」抽屉。菜品摘要在打开抽屉时建立快照，提交时发送这份快照，不受外部点菜单变化影响。
+2. 日期快捷项是今天、明天、后天，并提供原生日期选择器。普通用户不能选择早于服务端 `today` 的日期，owner 可以补录过去日期。没有 30 天上限，当前允许选择原生日期控件可表示的有效日期。
+3. 用餐固定为早餐、午餐、晚餐、宵夜。所选日期和用餐已经有订单时，界面显示已有菜品数量，提交后合并。
+4. `defaultPick` 按工作日和周末的默认习惯选择未来两天内尚未占用的一餐，所有候选都占用时回到今天晚餐。
+5. 下单按钮离线时禁用并显示「离线中」。成功收到 `placeOrder` ack 后，提交的菜从点菜单移走。同一日期和用餐由 Durable Object 合并，份数相加并保留原订单的首个下单人。
+6. 编辑订单使用抽屉草稿。日期可以任意选择有效日期，过去日期只有 owner 可选。用餐四个按钮常驻，菜品可加减份数、删除，或通过独立的选菜面板加入。改动只在草稿中生效，保存时一次发送 `saveMeal` 与 `rev`。目标日期和用餐已有其他订单时，保存前显示合并提示。关闭有未保存改动的面板会先确认。
+7. 保存、删除在离线时禁用。服务端返回 `conflict` 时提示订单已被修改并关闭面板。菜品删光后保存会删除整张订单。
+8. 尚未过饭点的订单所有人都可以编辑或删除。早于服务端 `today` 的订单只有 owner 可以编辑或删除。今天已过饭点的订单进入订单页，当前页面只给 owner 显示编辑/删除入口。下单和 owner 的补录都走同一套在线请求。
 
-| 模块 | 负责文件 | 不许改 |
+## 同步、离线与凌晨 4 点
+
+- 点菜单的 `set`、`removeMany`、`clear` 在本地立即生效，并持久化到离线 outbox，联网后重放。
+- 订单的 `placeOrder`、`saveMeal`、`deleteMeal` 必须在线，按钮在离线时禁用并显示「离线中」。
+- 买菜勾选目前允许离线操作。勾选先写入 `buyQueue` 并立即叠加到界面，队列持久化到本机。恢复在线后发送 `buy`，服务端 ack 后移除队列。明确拒绝时才撤销并提示，断网或超时不会回滚本地勾选。
+- 每天北京时间凌晨 4 点的定时任务不修改、不清理点菜单。刷新快照时仍会带上现存点菜单，只清理过期 `op_seen`，并广播 `today` 变化，让昨天的订单离开备菜页。
+- 点菜单中最早一项的加入时间早于 `today` 时，点菜单顶部显示加入日期并提供清空按钮。
+- 下单、修改或删除尚未过饭点的订单会发送 Bark 通知，标题使用 `mealTitle`。修改或删除早于 `today` 的订单不推送。
+- `dish_stat` 与订单写入同一批次。下单增加，改单按差值调整，删除减少，合并不重复增加。
+
+## 定制选项的边界
+
+定制菜的选项由 `src/lib/custom-store.ts` 管理，持久化键为 `tidy-cookbook-custom-choices`，只存在当前浏览器的 localStorage。默认值来自 `src/data/custom-options.ts`。这些选择不会进入 `CartItem`、`MealItem`、同步协议或数据库，因此只在当前设备的点菜单界面展示，换设备或下单后订单卡片都不会带出定制内容。
+
+这是一项待拍板差异。需要决定定制选项是否应该绑定到点菜单行或订单行，并确定是否允许跨设备同步。当前文档不把本机定制状态当作订单数据。
+
+## 数据库约定
+
+`migrations/0006_meal_slots.sql` 增加 `meal_date`、`slot`、`rev`、`updated_at`，并建立 `shopping_done` 与 `op_seen`。`meal_date` 是北京时间餐饮日的 `YYYY-MM-DD`，`slot` 为 1 到 4。迁移时按 `ordered_at + 4 小时` 回填日期，旧记录默认晚餐。
+
+同一日期和用餐的合并由 Durable Object 保证，不建立新的唯一索引，以兼容旧数据中同一天出现多张晚餐订单的情况。`cart_state` 保留但不再参与当前点菜单同步。
+
+## 当前实现与待拍板差异
+
+| 项目 | 当前代码 | 待拍板事项 |
 |---|---|---|
-| A 服务端 | `migrations/0006_meal_slots.sql`、`schema.sql`、`worker/*`、`wrangler.jsonc` 注释 | `src/**`（除了只读引用） |
-| B 前端数据层 | `src/lib/store.ts`、`src/lib/sync.ts`、`src/lib/history-store.ts`、`src/lib/shopping.ts`、新建 `src/components/meal-picker.tsx`；把 `add-button` / `custom-option-drawer` / `draw-view` / `dish-sheet` 里的 `locked` 判断删掉 | 视图的其他部分 |
-| C 点菜单页 | `src/components/cart-view.tsx`、新建 `src/components/order-confirm-sheet.tsx`、`src/components/tab-bar.tsx`（「历史」角标显示待吃单数） | `history-view.tsx`、`menu-view.tsx` |
-| D 历史订单页 | 新建 `src/components/pending-meals.tsx`、`src/components/meal-edit-sheet.tsx`、`src/components/dish-picker-sheet.tsx`；改 `src/components/shopping-list.tsx`；对 `history-view.tsx` 只做最小改动 | `menu-view.tsx` |
+| 备菜空状态 | 「大厨摸鱼中」和「去下单」 | 是否统一为产品文案「还没有要做的菜」和「去点菜」 |
+| 买菜离线 | 本地 `buyQueue` 乐观勾选，恢复在线后重放 | 是否改为离线时完全禁用，或保留当前离线勾选 |
+| 定制选项 | 仅当前设备 localStorage，订单只存菜品和份数 | 是否把定制值绑定并同步到点菜单或订单 |
+| 编辑日期上限 | 当前没有 30 天上限，owner 可补录过去日期 | 是否增加未来日期上限，以及上限天数 |
+| 买菜清单排序 | 勾选后不移动行，只显示删除线 | 是否需要将已勾选项沉到分组底部 |
+| 今日过饭点的订单 | 订单页当前只给 owner 显示编辑/删除入口 | 是否让普通用户继续编辑当天已过饭点的订单 |
 
-**冲突提醒**：另一个 agent 正在主目录改 `history-view.tsx`（历史页交互）和 `menu-view.tsx`（菜单动效）。
-- 任何人都不要改 `menu-view.tsx`、`dish-card.tsx` 的动效相关代码。选菜弹窗是新组件，不复用 MenuView。
-- `history-view.tsx` 只允许：挂载 `<PendingMeals />`、MealCard 标题改用 `mealTitle`、加「修改」按钮、去掉 `locked`。其余结构、动效、样式一行不动。
+以上差异只记录当前行为和决策入口，不在本文中改变产品代码。
 
-## 通用约定
+## 代码入口
 
-见仓库根 `AGENTS.md`：颜色只用 token、图标只用 phosphor、标题 `font-display`、可点击卡片用 `div role="button"`、注释中文。
-抽屉用已有的 `vaul`（参考 `custom-option-drawer.tsx`），确认框用 `useConfirm`，提示用 `sonner` 的 `toast`。
-完成后跑 `pnpm exec tsc --noEmit -p .`、`pnpm cf:typecheck`、`pnpm lint`，只修自己负责文件里的错误。不要提交 git，交给验收。
+| 能力 | 主要文件 |
+|---|---|
+| 餐饮日、用餐、默认下单时间 | `src/lib/meal-time.ts` |
+| 同步协议与快照类型 | `src/lib/protocol.ts` |
+| 点菜单与离线队列 | `src/lib/store.ts`、`src/lib/sync.ts` |
+| 订单请求与买菜队列 | `src/lib/meal-actions.ts` |
+| 订单范围和分页 | `src/lib/history-store.ts`、`worker/index.ts` |
+| 备菜与筛选 | `src/components/prep-view.tsx` |
+| 买菜清单 | `src/lib/shopping.ts`、`src/components/shopping-list.tsx` |
+| 定制选项 | `src/lib/custom-store.ts`、`src/data/custom-options.ts` |

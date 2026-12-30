@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 把 public/images/dishes/*.png 压成 800px 宽的 webp，原 png 移到仓库根 .raw-images/ 备份（Git LFS 入库，不进构建产物）
 # 依赖：cwebp（brew install webp）
+# 原生 Windows 请运行 node scripts/optimize-images.mjs，生产构建也使用该跨平台入口。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
